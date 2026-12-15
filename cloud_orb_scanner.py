@@ -1,0 +1,688 @@
+"""Cloud-Ready XAUUSD 5-Minute Multi-Session ORB Scanner -> Direct Telegram.
+
+Supports single-pass execution (`--once` for GitHub Actions cron), continuous
+loop execution (`--loop` for local testing), and `--dry-run` verification.
+Pulls live 5m Gold candles (`GC=F`, falling back to `MGC=F`) via yfinance,
+evaluates London and New York Opening Range Breakouts on confirmed closed bars,
+tracks deduplication state in `scanner_state.json`, and sends HTML alerts
+directly to the Telegram Bot API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import logging
+import math
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
+STATE_PATH = BASE_DIR / "scanner_state.json"
+
+TELEGRAM_API_BASE = "https://api.telegram.org"
+TICKER_CANDIDATES = ("GC=F", "MGC=F")
+YF_PERIOD = "5d"
+YF_INTERVAL = "5m"
+WAKE_OFFSET_SECONDS = 3
+SIGNAL_MAX_AGE_MINUTES = 45
+
+# Strategy parameters matching backtest_multisession_orb.py & xauusd_5m_scalper.pine
+ATR_PERIOD = 14
+SL_ATR_MULT = 1.25
+TP_ATR_MULT = 2.50
+MAX_SPIKE_ATR_MULT = 3.0
+MIN_ORB_BARS = 4
+HARD_FLAT_MINUTES = 20 * 60 + 55  # 20:55 UTC
+
+# Active sessions (Asian session skipped by default):
+# (name, orb_start_min, orb_end_min, trade_start_min, trade_end_min) in UTC
+ACTIVE_SESSIONS = (
+    ("London", 7 * 60, 7 * 60 + 30, 7 * 60 + 30, 13 * 60),
+    ("NY", 13 * 60 + 30, 14 * 60, 14 * 60, 20 * 60 + 30),
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logging.getLogger("yfinance").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logger = logging.getLogger("cloud_orb_scanner")
+
+_STOP_REQUESTED = False
+
+
+def _handle_stop_signal(signum: int, _frame: Any) -> None:
+    """Handle SIGINT/SIGTERM for graceful shutdown in --loop mode."""
+    global _STOP_REQUESTED
+    logger.info("Received signal %s; stopping scanner...", signum)
+    _STOP_REQUESTED = True
+
+
+@dataclass(frozen=True)
+class ORBSignal:
+    """Confirmed 5-minute ORB breakout signal."""
+
+    session: str
+    direction: str  # "BUY" or "SELL"
+    bar_time: pd.Timestamp
+    entry: float
+    sl: float
+    tp: float
+    orb_high: float
+    orb_low: float
+    atr14: float
+
+    @property
+    def key(self) -> str:
+        """Unique idempotency key for deduplication across GitHub Action runs."""
+        return f"{self.bar_time.strftime('%Y-%m-%dT%H:%M:%SZ')}|{self.session}|{self.direction}"
+
+    def format_telegram_html(self) -> str:
+        """Format alert cleanly as Telegram HTML with BUY/SELL emojis."""
+        emoji = "🟢" if self.direction == "BUY" else "🔴"
+        ts_str = self.bar_time.strftime("%Y-%m-%d %H:%M UTC")
+        return "\n".join(
+            [
+                f"{emoji} <b>XAUUSD 5m ORB {html.escape(self.direction)}</b>",
+                "",
+                f"• <b>Session:</b> <code>{html.escape(self.session)}</code>",
+                f"• <b>Entry:</b> <code>{self.entry:.2f}</code>",
+                f"• <b>SL:</b> <code>{self.sl:.2f}</code>",
+                f"• <b>TP:</b> <code>{self.tp:.2f}</code>",
+                f"• <b>ORB High:</b> <code>{self.orb_high:.2f}</code>",
+                f"• <b>ORB Low:</b> <code>{self.orb_low:.2f}</code>",
+                f"• <b>ATR(14):</b> <code>{self.atr14:.2f}</code>",
+                f"• <b>Time:</b> <code>{html.escape(ts_str)}</code>",
+            ]
+        )
+
+
+def _get_telegram_config() -> tuple[str, str]:
+    """Read TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env (falling back to .env)."""
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH, override=False)
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    return bot_token, chat_id
+
+
+def _normalize_yf_df(raw: pd.DataFrame) -> pd.DataFrame:
+    """Normalize yfinance DataFrame columns and UTC index."""
+    if raw.empty:
+        return raw
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.rename(columns={c: str(c).strip().capitalize() for c in df.columns})
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    for col in required:
+        if col not in df.columns:
+            raise ValueError(f"Missing column {col} in market feed")
+    df = df[required].copy()
+
+    idx = pd.to_datetime(df.index)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    else:
+        idx = idx.tz_convert("UTC")
+    df.index = idx
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df["Volume"] = df["Volume"].fillna(0.0).astype(float)
+    for col in ("Open", "High", "Low", "Close"):
+        df[col] = df[col].astype(float)
+    return df
+
+
+def fetch_closed_m5_candles(
+    tickers: tuple[str, ...] = TICKER_CANDIDATES,
+    now_utc: Optional[datetime] = None,
+) -> tuple[pd.DataFrame, str]:
+    """Fetch 5-minute OHLCV candles and exclude any unclosed/forming final bar."""
+    now_ts = pd.Timestamp(now_utc or datetime.now(timezone.utc))
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    else:
+        now_ts = now_ts.tz_convert("UTC")
+
+    last_error: Optional[Exception] = None
+    for ticker in tickers:
+        try:
+            raw = yf.download(
+                ticker,
+                period=YF_PERIOD,
+                interval=YF_INTERVAL,
+                progress=False,
+                auto_adjust=False,
+            )
+            df = _normalize_yf_df(raw)
+            if df.empty or len(df) < ATR_PERIOD + 5:
+                continue
+
+            # Exclude any bar whose 5m candle window has not closed
+            df = df[(df.index + pd.Timedelta(minutes=5)) <= now_ts]
+            if df.empty:
+                continue
+
+            # Yahoo CME futures (GC=F / MGC=F) have ~10m delay and continue updating
+            # the newest bar until ~15m old (or Volume == 0 while forming). Drop it
+            # so only immutable closed bars are evaluated.
+            while len(df) > 1:
+                last_idx = df.index[-1]
+                last_vol = float(df["Volume"].iloc[-1])
+                age = now_ts - last_idx
+                if age < pd.Timedelta(minutes=15) or (
+                    last_vol == 0.0 and age < pd.Timedelta(minutes=30)
+                ):
+                    df = df.iloc[:-1]
+                else:
+                    break
+
+            if len(df) >= ATR_PERIOD + 5:
+                return df, ticker
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Feed fetch failed for %s: %s", ticker, exc)
+
+    raise RuntimeError(f"All 5m Gold feeds failed ({tickers}): {last_error}")
+
+
+def prepare_indicators_and_ranges(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute 14-period Wilder ATR and London/NY Opening Ranges."""
+    out = df.copy()
+    prev_close = out["Close"].shift(1)
+    tr = pd.concat(
+        [
+            out["High"] - out["Low"],
+            (out["High"] - prev_close).abs(),
+            (out["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["atr14"] = tr.ewm(
+        alpha=1.0 / ATR_PERIOD, adjust=False, min_periods=ATR_PERIOD
+    ).mean()
+
+    mins = out.index.hour * 60 + out.index.minute
+    out["mins"] = mins
+    out["is_weekday"] = out.index.day_of_week < 5
+    dates = pd.Series(out.index.date, index=out.index)
+
+    for name, or_start, or_end, _, _ in ACTIVE_SESSIONS:
+        mask = (mins >= or_start) & (mins < or_end) & out["is_weekday"]
+        if mask.any():
+            grouped = out[mask].groupby(out.index[mask].date).agg(
+                or_high=("High", "max"),
+                or_low=("Low", "min"),
+                or_cnt=("Close", "count"),
+            )
+            grouped = grouped[grouped["or_cnt"] >= MIN_ORB_BARS]
+            out[f"{name}_or_high"] = dates.map(grouped["or_high"]).to_numpy()
+            out[f"{name}_or_low"] = dates.map(grouped["or_low"]).to_numpy()
+        else:
+            out[f"{name}_or_high"] = np.nan
+            out[f"{name}_or_low"] = np.nan
+
+    return out
+
+
+def _empty_state() -> dict[str, Any]:
+    """Return clean initial state dictionary."""
+    return {
+        "sent_signals": [],
+        "session_directions": {},
+        "active_trade": None,
+        "last_state_bar": None,
+    }
+
+
+def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
+    """Load persisted state JSON if present."""
+    if not path.exists():
+        return _empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _empty_state()
+        base = _empty_state()
+        base.update(data)
+        return base
+    except Exception as exc:
+        logger.warning("Could not parse %s (%s); starting fresh state", path, exc)
+        return _empty_state()
+
+
+def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
+    """Persist state to disk only if contents changed; return True if written."""
+    normalized = {
+        "sent_signals": sorted(set(state.get("sent_signals", [])))[-500:],
+        "session_directions": {
+            k: state["session_directions"][k]
+            for k in sorted(state.get("session_directions", {}).keys())[-60:]
+        },
+        "active_trade": state.get("active_trade"),
+        "last_state_bar": state.get("last_state_bar"),
+    }
+    new_json = json.dumps(normalized, indent=2) + "\n"
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == new_json:
+                return False
+        except OSError:
+            pass
+
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(new_json, encoding="utf-8")
+    tmp_path.replace(path)
+    return True
+
+
+def _update_active_trade(
+    active_trade: Optional[dict[str, Any]],
+    bar_ts: pd.Timestamp,
+    bar_open: float,
+    bar_high: float,
+    bar_low: float,
+    mins: int,
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """Advance virtual trade state on closed bar; returns (new_trade, did_close)."""
+    if active_trade is None:
+        return None, False
+    entry_ts = pd.Timestamp(active_trade["bar_time"])
+    if bar_ts <= entry_ts:
+        return active_trade, False
+
+    direction = active_trade["direction"]
+    sl = float(active_trade["sl"])
+    tp = float(active_trade["tp"])
+    entry_date = active_trade["entry_date"]
+    bar_date = bar_ts.strftime("%Y-%m-%d")
+
+    if mins >= HARD_FLAT_MINUTES or bar_date > entry_date:
+        logger.info("Virtual trade closed (HARD_FLAT_2055 at %.2f)", bar_open)
+        return None, True
+    if (bar_low <= sl) if direction == "BUY" else (bar_high >= sl):
+        logger.info("Virtual trade closed (SL %.2f hit)", sl)
+        return None, True
+    if (bar_high >= tp) if direction == "BUY" else (bar_low <= tp):
+        logger.info("Virtual trade closed (TP %.2f hit)", tp)
+        return None, True
+    return active_trade, False
+
+
+def evaluate_session_bars(
+    df: pd.DataFrame,
+    state: dict[str, Any],
+    now_utc: Optional[datetime] = None,
+    full_history: bool = False,
+) -> tuple[list[ORBSignal], bool]:
+    """Evaluate closed M5 bars against London & NY ORB rules.
+
+    Returns `(signals_to_send, state_changed)`.
+    In `--once` mode (`full_history=False`), scans only bars strictly after
+    `last_state_bar` within the current UTC day (or recent SIGNAL_MAX_AGE_MINUTES
+    window) so `scanner_state.json` only changes when a trade opens or closes.
+    """
+    if len(df) < 2:
+        return [], False
+
+    now_ts = pd.Timestamp(now_utc or datetime.now(timezone.utc))
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    else:
+        now_ts = now_ts.tz_convert("UTC")
+
+    sent_set = set(state.get("sent_signals", []))
+    sess_dirs: dict[str, list[str]] = {
+        k: list(v) for k, v in state.get("session_directions", {}).items()
+    }
+    active_trade: Optional[dict[str, Any]] = state.get("active_trade")
+    last_state_bar_str = state.get("last_state_bar")
+    last_state_ts = pd.Timestamp(last_state_bar_str) if last_state_bar_str else None
+
+    if full_history:
+        start_idx = 1
+    else:
+        today_str = now_ts.strftime("%Y-%m-%d")
+        mask = df.index.strftime("%Y-%m-%d") == today_str
+        if last_state_ts is not None:
+            mask = mask & (df.index > last_state_ts)
+        if not mask.any():
+            return [], False
+        start_idx = max(1, int(np.argmax(mask)))
+
+    signals: list[ORBSignal] = []
+    state_changed = False
+
+    for k in range(start_idx, len(df)):
+        bar_ts = df.index[k]
+        bar_open = float(df["Open"].iloc[k])
+        bar_high = float(df["High"].iloc[k])
+        bar_low = float(df["Low"].iloc[k])
+        bar_close = float(df["Close"].iloc[k])
+        prev_close = float(df["Close"].iloc[k - 1])
+        atr_val = float(df["atr14"].iloc[k])
+        mins = int(df["mins"].iloc[k])
+        is_wk = bool(df["is_weekday"].iloc[k])
+        day_str = bar_ts.strftime("%Y-%m-%d")
+
+        active_trade, did_close = _update_active_trade(
+            active_trade, bar_ts, bar_open, bar_high, bar_low, mins
+        )
+        if did_close:
+            state["last_state_bar"] = bar_ts.isoformat()
+            state_changed = True
+
+        bar_range = bar_high - bar_low
+        if (
+            active_trade is None
+            and is_wk
+            and mins < HARD_FLAT_MINUTES
+            and math.isfinite(atr_val)
+            and atr_val > 0.0
+            and bar_range > 0.0
+            and bar_range <= MAX_SPIKE_ATR_MULT * atr_val
+        ):
+            for sess_name, _, _, tr_start, tr_end in ACTIVE_SESSIONS:
+                if not (tr_start <= mins < tr_end):
+                    continue
+
+                orh = float(df[f"{sess_name}_or_high"].iloc[k])
+                orl = float(df[f"{sess_name}_or_low"].iloc[k])
+                if not (math.isfinite(orh) and math.isfinite(orl) and orh > orl):
+                    break
+
+                sess_key = f"{day_str}|{sess_name}"
+                used_dirs = set(sess_dirs.get(sess_key, []))
+
+                raw_long = (
+                    (bar_close > orh)
+                    and (prev_close <= orh)
+                    and (bar_close > bar_open)
+                )
+                raw_short = (
+                    (bar_close < orl)
+                    and (prev_close >= orl)
+                    and (bar_close < bar_open)
+                )
+
+                direction: Optional[str] = None
+                if raw_long and "BUY" not in used_dirs:
+                    direction = "BUY"
+                elif raw_short and not raw_long and "SELL" not in used_dirs:
+                    direction = "SELL"
+
+                if direction is not None:
+                    sign = 1.0 if direction == "BUY" else -1.0
+                    sl_px = bar_close - sign * (SL_ATR_MULT * atr_val)
+                    tp_px = bar_close + sign * (TP_ATR_MULT * atr_val)
+                    sig = ORBSignal(
+                        session=sess_name,
+                        direction=direction,
+                        bar_time=bar_ts,
+                        entry=bar_close,
+                        sl=sl_px,
+                        tp=tp_px,
+                        orb_high=orh,
+                        orb_low=orl,
+                        atr14=atr_val,
+                    )
+                    if sig.key not in sent_set:
+                        sent_set.add(sig.key)
+                        sess_dirs.setdefault(sess_key, []).append(direction)
+                        active_trade = {
+                            "session": sess_name,
+                            "direction": direction,
+                            "bar_time": bar_ts.isoformat(),
+                            "entry_date": day_str,
+                            "entry": bar_close,
+                            "sl": sl_px,
+                            "tp": tp_px,
+                        }
+                        state["last_state_bar"] = bar_ts.isoformat()
+                        state_changed = True
+
+                        if full_history or (now_ts - bar_ts) <= pd.Timedelta(
+                            minutes=SIGNAL_MAX_AGE_MINUTES
+                        ):
+                            signals.append(sig)
+                        else:
+                            logger.warning(
+                                "Recorded stale signal [%s] without sending (age > %sm)",
+                                sig.key,
+                                SIGNAL_MAX_AGE_MINUTES,
+                            )
+                break
+
+    state["sent_signals"] = sorted(sent_set)
+    state["session_directions"] = sess_dirs
+    state["active_trade"] = active_trade
+    return signals, state_changed
+
+
+def send_telegram_alert(html_text: str, bot_token: str, chat_id: str) -> dict[str, Any]:
+    """Send HTML alert directly via Telegram Bot API."""
+    if not bot_token or not chat_id:
+        raise RuntimeError(
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in environment/.env"
+        )
+    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    with httpx.Client(timeout=10.0) as client:
+        resp = client.post(url, json=payload)
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"ok": False, "description": resp.text}
+        if resp.status_code >= 400 or not data.get("ok", False):
+            raise RuntimeError(
+                f"Telegram API error ({resp.status_code}): {data.get('description', resp.text)}"
+            )
+        return data
+
+
+def _describe_current_session_status(now_utc: datetime) -> str:
+    """Return human-readable UTC session status string."""
+    if now_utc.weekday() >= 5:
+        return "Weekend (Markets Closed)"
+    mins = now_utc.hour * 60 + now_utc.minute
+    for name, or_s, or_e, tr_s, tr_e in ACTIVE_SESSIONS:
+        if or_s <= mins < or_e:
+            return f"{name} ORB Window ({or_s//60:02d}:{or_s%60:02d}-{or_e//60:02d}:{or_e%60:02d} UTC)"
+        if tr_s <= mins < tr_e:
+            return f"{name} Breakout Window ({tr_s//60:02d}:{tr_s%60:02d}-{tr_e//60:02d}:{tr_e%60:02d} UTC)"
+    if 0 <= mins < 6 * 60 + 30:
+        return "Asian Session (Skipped by Strategy)"
+    return "Inter-Session / Rollover Pause"
+
+
+def run_dry_run() -> int:
+    """Print live feed verification, session status, ORB/ATR, and sample Telegram HTML."""
+    now_utc = datetime.now(timezone.utc)
+    df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_utc)
+    df = prepare_indicators_and_ranges(df_raw)
+
+    sim_state = _empty_state()
+    hist_signals, _ = evaluate_session_bars(df, sim_state, now_utc=now_utc, full_history=True)
+
+    latest_sess_row = None
+    latest_sess_name = None
+    latest_sess_ts = None
+    for k in range(len(df) - 1, -1, -1):
+        mins = int(df["mins"].iloc[k])
+        if not bool(df["is_weekday"].iloc[k]):
+            continue
+        for sess_name, _, _, tr_start, tr_end in ACTIVE_SESSIONS:
+            if tr_start <= mins < tr_end:
+                orh = float(df[f"{sess_name}_or_high"].iloc[k])
+                orl = float(df[f"{sess_name}_or_low"].iloc[k])
+                atr_val = float(df["atr14"].iloc[k])
+                if math.isfinite(orh) and math.isfinite(orl) and math.isfinite(atr_val):
+                    latest_sess_row = df.iloc[k]
+                    latest_sess_name = sess_name
+                    latest_sess_ts = df.index[k]
+                    break
+        if latest_sess_row is not None:
+            break
+
+    print("=== XAUUSD 5m Cloud ORB Scanner Dry Run ===")
+    print(f"Current UTC Time     : {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    print(f"Session Status       : {_describe_current_session_status(now_utc)}")
+    print(f"Active Ticker        : {active_ticker} (yfinance, {len(df)} closed 5m bars)")
+    print(
+        f"Latest Closed Bar    : {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} "
+        f"(Close={df['Close'].iloc[-1]:.2f}, ATR14={df['atr14'].iloc[-1]:.2f})"
+    )
+
+    if latest_sess_row is not None and latest_sess_name is not None and latest_sess_ts is not None:
+        orh = float(latest_sess_row[f"{latest_sess_name}_or_high"])
+        orl = float(latest_sess_row[f"{latest_sess_name}_or_low"])
+        atr_val = float(latest_sess_row["atr14"])
+        close_px = float(latest_sess_row["Close"])
+        print(f"Latest Session Bar   : {latest_sess_ts.strftime('%Y-%m-%d %H:%M UTC')} ({latest_sess_name})")
+        print(f"ORB High / Low       : {orh:.2f} / {orl:.2f} | ATR(14): {atr_val:.2f}")
+
+        if hist_signals:
+            sample = hist_signals[-1]
+            print(f"Latest 5d Breakout   : {sample.key} ({len(hist_signals)} total signals in 5d)")
+        else:
+            direction = "BUY" if close_px >= (orh + orl) / 2.0 else "SELL"
+            sign = 1.0 if direction == "BUY" else -1.0
+            sample = ORBSignal(
+                session=latest_sess_name,
+                direction=direction,
+                bar_time=latest_sess_ts,
+                entry=close_px,
+                sl=close_px - sign * SL_ATR_MULT * atr_val,
+                tp=close_px + sign * TP_ATR_MULT * atr_val,
+                orb_high=orh,
+                orb_low=orl,
+                atr14=atr_val,
+            )
+            print("Latest 5d Breakout   : None (showing sample HTML payload from latest session bar)")
+
+        print("--- Sample Telegram HTML Payload ---")
+        print(sample.format_telegram_html())
+    else:
+        print("No valid London/NY session bar with complete ORB range found in 5d window.")
+
+    return 0
+
+
+def run_once(state_path: Path = STATE_PATH) -> int:
+    """Single-pass execution for GitHub Actions cron / manual dispatch."""
+    now_utc = datetime.now(timezone.utc)
+    bot_token, chat_id = _get_telegram_config()
+    if not bot_token or not chat_id:
+        logger.error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.")
+        return 1
+
+    df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_utc)
+    df = prepare_indicators_and_ranges(df_raw)
+    state = load_state(state_path)
+    signals, state_changed = evaluate_session_bars(
+        df, state, now_utc=now_utc, full_history=False
+    )
+
+    for sig in signals:
+        resp = send_telegram_alert(sig.format_telegram_html(), bot_token, chat_id)
+        msg_id = resp.get("result", {}).get("message_id")
+        logger.info("Sent Telegram alert [%s] ticker=%s msg_id=%s", sig.key, active_ticker, msg_id)
+
+    if state_changed:
+        written = save_state(state, state_path)
+        logger.info("State updated in %s (written=%s)", state_path.name, written)
+    else:
+        logger.info(
+            "Scan complete | ticker=%s | session=%s | latest_closed=%s | signals=0 | state_unchanged=True",
+            active_ticker,
+            _describe_current_session_status(now_utc),
+            df.index[-1].strftime("%Y-%m-%d %H:%M UTC"),
+        )
+    return 0
+
+
+def _seconds_until_next_wake(offset_sec: int = WAKE_OFFSET_SECONDS) -> float:
+    """Compute seconds until next 5-minute close + offset (:00:03, :05:03, ... UTC)."""
+    now_epoch = time.time()
+    next_slot = (math.floor((now_epoch - offset_sec) / 300.0) + 1) * 300.0 + offset_sec
+    return max(0.5, next_slot - now_epoch)
+
+
+def run_loop(state_path: Path = STATE_PATH) -> int:
+    """Continuous local loop aligned to 5m bar closes (+3s UTC)."""
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+    while not _STOP_REQUESTED:
+        try:
+            rc = run_once(state_path)
+            if rc != 0:
+                return rc
+        except Exception:
+            logger.exception("Error during --loop scan cycle")
+
+        sleep_sec = _seconds_until_next_wake(WAKE_OFFSET_SECONDS)
+        next_wake = datetime.now(timezone.utc) + timedelta(seconds=sleep_sec)
+        logger.info("Sleeping %.1fs until %s", sleep_sec, next_wake.strftime("%H:%M:%S UTC"))
+
+        deadline = time.monotonic() + sleep_sec
+        while not _STOP_REQUESTED and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+    logger.info("Cloud scanner loop stopped cleanly.")
+    return 0
+
+
+def main() -> int:
+    """CLI entrypoint supporting --once, --loop, and --dry-run modes."""
+    parser = argparse.ArgumentParser(description="Cloud XAUUSD 5m Multi-Session ORB Scanner")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--once",
+        action="store_true",
+        help="Single-pass evaluation for GitHub Actions cron and exit.",
+    )
+    mode_group.add_argument(
+        "--loop",
+        action="store_true",
+        help="Run continuously every 5 minutes (+3s UTC) for local operation.",
+    )
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify live feed and print session status, ORB/ATR, and sample Telegram HTML without sending.",
+    )
+    args = parser.parse_args()
+
+    if args.dry_run:
+        return run_dry_run()
+    if args.loop:
+        return run_loop()
+    return run_once()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

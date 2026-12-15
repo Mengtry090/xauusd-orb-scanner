@@ -1,0 +1,9 @@
+# Secrets & virtual environments
+.env
+.venv/
+
+# Python caches & temporary files
+__pycache__/
+*.py[cod]
+*.tmp
+*.log
