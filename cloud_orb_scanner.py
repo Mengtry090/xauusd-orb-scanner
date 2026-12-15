@@ -518,6 +518,268 @@ def _describe_current_session_status(now_utc: datetime) -> str:
     return "Inter-Session / Rollover Pause"
 
 
+def _next_orb_window(now_utc: datetime) -> tuple[str, datetime]:
+    """Return (session_name, start_datetime_utc) for the next London/NY ORB window."""
+    for day_offset in range(0, 5):
+        cand_date = (now_utc + timedelta(days=day_offset)).date()
+        if cand_date.weekday() >= 5:
+            continue
+        for name, orb_s, _, _, _ in ACTIVE_SESSIONS:
+            start_dt = datetime(
+                cand_date.year,
+                cand_date.month,
+                cand_date.day,
+                orb_s // 60,
+                orb_s % 60,
+                tzinfo=timezone.utc,
+            )
+            if start_dt > now_utc:
+                return name, start_dt
+    # Fallback (unreachable within 5 days, Mon-Fri always hits within <=3 days)
+    return ACTIVE_SESSIONS[0][0], now_utc + timedelta(days=1)
+
+
+def _format_countdown(delta: timedelta) -> str:
+    """Format a positive timedelta cleanly as 'Xd Yh Zm' or 'Yh Zm'."""
+    total_mins = max(0, int(math.ceil(delta.total_seconds() / 60.0)))
+    days, rem_mins = divmod(total_mins, 24 * 60)
+    hours, mins = divmod(rem_mins, 60)
+    parts: list[str] = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}h")
+    parts.append(f"{mins}m")
+    return " ".join(parts)
+
+
+def _find_previous_orb_summary(df: pd.DataFrame) -> Optional[dict[str, Any]]:
+    """Return summary dict of the most recent valid London/NY ORB session in df."""
+    for k in range(len(df) - 1, -1, -1):
+        if not bool(df["is_weekday"].iloc[k]):
+            continue
+        mins = int(df["mins"].iloc[k])
+        for sess_name, _, _, tr_s, tr_e in ACTIVE_SESSIONS:
+            if tr_s <= mins < tr_e:
+                orh = float(df[f"{sess_name}_or_high"].iloc[k])
+                orl = float(df[f"{sess_name}_or_low"].iloc[k])
+                if math.isfinite(orh) and math.isfinite(orl) and orh > orl:
+                    return {
+                        "session": sess_name,
+                        "date": df.index[k].strftime("%Y-%m-%d"),
+                        "orb_high": orh,
+                        "orb_low": orl,
+                        "range": orh - orl,
+                        "last_close": float(df["Close"].iloc[k]),
+                    }
+    return None
+
+
+def _format_active_trade_line(active_trade: Optional[dict[str, Any]]) -> str:
+    """Render current virtual position summary from scanner_state.json."""
+    if not isinstance(active_trade, dict):
+        return "<code>Flat (watching for breakout)</code>"
+    direction = html.escape(str(active_trade.get("direction", "?")))
+    sess = html.escape(str(active_trade.get("session", "?")))
+    entry = float(active_trade.get("entry", 0.0))
+    sl = float(active_trade.get("sl", 0.0))
+    tp = float(active_trade.get("tp", 0.0))
+    return (
+        f"<code>{direction} ({sess}) @ {entry:.2f} | SL {sl:.2f} | TP {tp:.2f}</code>"
+    )
+
+
+def get_market_analysis_html(
+    now_utc: Optional[datetime] = None,
+    state_path: Path = STATE_PATH,
+) -> str:
+    """Return a read-only Telegram HTML market & ORB status report.
+
+    Does not send Telegram alerts or mutate `scanner_state.json`.
+    """
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+
+    df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_dt)
+    df = prepare_indicators_and_ranges(df_raw)
+    state = load_state(state_path)
+
+    latest_ts = df.index[-1]
+    latest_close = float(df["Close"].iloc[-1])
+    latest_atr = float(df["atr14"].iloc[-1])
+    atr_str = f"${latest_atr:.2f}" if math.isfinite(latest_atr) else "N/A"
+    today_str = now_dt.strftime("%Y-%m-%d")
+    mins_now = now_dt.hour * 60 + now_dt.minute
+    is_wk_now = now_dt.weekday() < 5
+    active_trade = state.get("active_trade")
+
+    date_strs = df.index.strftime("%Y-%m-%d")
+
+    # Check if currently inside an ORB formation window or active breakout window
+    orb_sess: Optional[tuple[str, int, int, int, int]] = None
+    bo_sess: Optional[tuple[str, int, int, int, int]] = None
+    if is_wk_now:
+        for sess in ACTIVE_SESSIONS:
+            _, orb_s, orb_e, tr_s, tr_e = sess
+            if orb_s <= mins_now < orb_e:
+                orb_sess = sess
+                break
+            if tr_s <= mins_now < tr_e:
+                bo_sess = sess
+                break
+
+    ticker_esc = html.escape(active_ticker)
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+    bar_str = latest_ts.strftime("%Y-%m-%d %H:%M UTC")
+
+    # 1. Inside ORB formation window (07:00-07:30 or 13:30-14:00 UTC)
+    if orb_sess is not None:
+        sess_name, orb_s, orb_e, _, _ = orb_sess
+        orb_mask = (date_strs == today_str) & (df["mins"] >= orb_s) & (df["mins"] < orb_e)
+        orb_cnt = int(orb_mask.sum())
+        mins_left = max(0, orb_e - mins_now)
+
+        if orb_cnt > 0:
+            dev_high = float(df.loc[orb_mask, "High"].max())
+            dev_low = float(df.loc[orb_mask, "Low"].min())
+            range_line = (
+                f"<code>{dev_high:.2f}</code> / <code>{dev_low:.2f}</code> "
+                f"(Range: <code>${dev_high - dev_low:.2f}</code>)"
+            )
+        else:
+            range_line = "<code>Waiting for first closed bar (~10-15m Yahoo CME delay)</code>"
+
+        return "\n".join(
+            [
+                f"⏳ <b>XAUUSD 5m ORB — {html.escape(sess_name)} Range Forming</b>",
+                "",
+                f"• <b>Time:</b> <code>{now_str}</code>",
+                f"• <b>Session:</b> <code>{html.escape(sess_name)} ORB ({orb_s//60:02d}:{orb_s%60:02d}-{orb_e//60:02d}:{orb_e%60:02d} UTC)</code>",
+                f"• <b>Feed / Last Closed:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
+                f"• <b>ORB Bars Closed:</b> <code>{orb_cnt} / 6</code> (min {MIN_ORB_BARS} required)",
+                f"• <b>Developing High / Low:</b> {range_line}",
+                f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+                f"• <b>Status:</b> Waiting <code>{mins_left}m</code> for {html.escape(sess_name)} breakout window at <code>{orb_e//60:02d}:{orb_e%60:02d} UTC</code>.",
+            ]
+        )
+
+    # 2. Inside active breakout window (07:30-13:00 or 14:00-20:30 UTC)
+    if bo_sess is not None:
+        sess_name, orb_s, orb_e, tr_s, tr_e = bo_sess
+        orb_mask = (date_strs == today_str) & (df["mins"] >= orb_s) & (df["mins"] < orb_e)
+        orb_cnt = int(orb_mask.sum())
+
+        sess_key = f"{today_str}|{sess_name}"
+        used_dirs = set(state.get("session_directions", {}).get(sess_key, []))
+        buy_slot = "Used" if "BUY" in used_dirs else "Open"
+        sell_slot = "Used" if "SELL" in used_dirs else "Open"
+
+        lines = [
+            f"📡 <b>XAUUSD 5m ORB — {html.escape(sess_name)} Breakout Live</b>",
+            "",
+            f"• <b>Time:</b> <code>{now_str}</code>",
+            f"• <b>Session:</b> <code>{html.escape(sess_name)} ({tr_s//60:02d}:{tr_s%60:02d}-{tr_e//60:02d}:{tr_e%60:02d} UTC)</code>",
+            f"• <b>Feed / Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
+        ]
+
+        if orb_cnt > 0:
+            orh = float(df.loc[orb_mask, "High"].max())
+            orl = float(df.loc[orb_mask, "Low"].min())
+            rng = orh - orl
+            orb_ready = (orb_cnt >= MIN_ORB_BARS) and (orh > orl)
+            ready_note = "" if orb_ready else f" (awaiting &gt;= {MIN_ORB_BARS} closed bars)"
+
+            buy_gap = orh - latest_close
+            sell_gap = latest_close - orl
+            buy_txt = (
+                f"<code>+${buy_gap:.2f}</code> needed (&gt; <code>{orh:.2f}</code>)"
+                if buy_gap > 0.0
+                else f"<code>+${abs(buy_gap):.2f}</code> above ORB High (needs fresh close &gt; <code>{orh:.2f}</code>)"
+            )
+            sell_txt = (
+                f"<code>-${sell_gap:.2f}</code> needed (&lt; <code>{orl:.2f}</code>)"
+                if sell_gap > 0.0
+                else f"<code>-${abs(sell_gap):.2f}</code> below ORB Low (needs fresh close &lt; <code>{orl:.2f}</code>)"
+            )
+
+            lines.extend(
+                [
+                    f"• <b>ORB High / Low:</b> <code>{orh:.2f}</code> / <code>{orl:.2f}</code> (Range: <code>${rng:.2f}</code>, <code>{orb_cnt}</code> bars{ready_note})",
+                    f"• <b>BUY Breakout (&gt; High):</b> {buy_txt}",
+                    f"• <b>SELL Breakout (&lt; Low):</b> {sell_txt}",
+                ]
+            )
+        else:
+            lines.append(
+                f"• <b>ORB Status:</b> <code>0 / 6 closed bars from {orb_s//60:02d}:{orb_s%60:02d}-{orb_e//60:02d}:{orb_e%60:02d} UTC on feed yet</code>"
+            )
+
+        risk_note = (
+            f" | SL 1.25x: <code>${SL_ATR_MULT * latest_atr:.2f}</code> | TP 2.50x: <code>${TP_ATR_MULT * latest_atr:.2f}</code>"
+            if math.isfinite(latest_atr)
+            else ""
+        )
+        lines.extend(
+            [
+                f"• <b>ATR(14):</b> <code>{atr_str}</code>{risk_note}",
+                f"• <b>{html.escape(sess_name)} Slots:</b> <code>BUY: {buy_slot} | SELL: {sell_slot}</code>",
+                f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
+            ]
+        )
+
+        if isinstance(active_trade, dict):
+            status_msg = "Managing open virtual trade until SL/TP or 20:55 UTC hard flat."
+        elif buy_slot == "Used" and sell_slot == "Used":
+            status_msg = f"Max 2 trades used for {html.escape(sess_name)} today; waiting for next session."
+        elif orb_cnt < MIN_ORB_BARS:
+            status_msg = f"Waiting for at least {MIN_ORB_BARS} confirmed {html.escape(sess_name)} ORB bars on feed."
+        else:
+            status_msg = (
+                f"Scanning closed 5m bars for a breakout close outside ORB "
+                f"(max spike &lt;= 3.0x ATR)."
+            )
+        lines.append(f"• <b>Status:</b> {status_msg}")
+        return "\n".join(lines)
+
+    # 3. Between sessions / rollover / weekend
+    next_name, next_dt = _next_orb_window(now_dt)
+    countdown_str = _format_countdown(next_dt - now_dt)
+    prev_summary = _find_previous_orb_summary(df)
+
+    if prev_summary is not None:
+        prev_line = (
+            f"<code>{html.escape(prev_summary['session'])} ({prev_summary['date']}): "
+            f"High {prev_summary['orb_high']:.2f} / Low {prev_summary['orb_low']:.2f} "
+            f"(Range ${prev_summary['range']:.2f})</code>"
+        )
+    else:
+        prev_line = "<code>No completed London/NY ORB found in 5d window</code>"
+
+    status_label = _describe_current_session_status(now_dt)
+    wait_msg = (
+        "Managing open trade until 20:55 UTC hard flat; next ORB window is "
+        if isinstance(active_trade, dict)
+        else "Waiting for next Opening Range window: "
+    ) + f"<b>{html.escape(next_name)}</b> at <code>{next_dt.strftime('%Y-%m-%d %H:%M UTC')}</code>."
+
+    return "\n".join(
+        [
+            f"⏸️ <b>XAUUSD 5m ORB — {html.escape(status_label)}</b>",
+            "",
+            f"• <b>Time:</b> <code>{now_str}</code>",
+            f"• <b>Feed / Last Closed Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
+            f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+            f"• <b>Previous Session ORB:</b> {prev_line}",
+            f"• <b>Next ORB Window:</b> <code>{html.escape(next_name)}</code> in <code>{countdown_str}</code> (<code>{next_dt.strftime('%m-%d %H:%M UTC')}</code>)",
+            f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
+            f"• <b>Status:</b> {wait_msg}",
+        ]
+    )
+
+
 def run_dry_run() -> int:
     """Print live feed verification, session status, ORB/ATR, and sample Telegram HTML."""
     now_utc = datetime.now(timezone.utc)
