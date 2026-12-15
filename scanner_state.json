@@ -7,14 +7,6 @@
       "BUY"
     ]
   },
-  "active_trade": {
-    "session": "London",
-    "direction": "BUY",
-    "bar_time": "2026-12-15T07:45:00+00:00",
-    "entry_date": "2026-12-15",
-    "entry": 3732.60009765625,
-    "sl": 3727.5387647097295,
-    "tp": 3742.722763549291
-  },
-  "last_state_bar": "2026-12-15T07:45:00+00:00"
+  "active_trade": null,
+  "last_state_bar": "2026-12-15T07:50:00+00:00"
 }
