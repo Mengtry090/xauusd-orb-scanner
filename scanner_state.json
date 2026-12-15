@@ -1,12 +1,22 @@
 {
   "sent_signals": [
-    "2026-12-15T07:45:00Z|London|BUY"
+    "2026-12-15T07:45:00Z|London|BUY",
+    "2026-12-15T11:25:00Z|London|SELL"
   ],
   "session_directions": {
     "2026-12-15|London": [
-      "BUY"
+      "BUY",
+      "SELL"
     ]
   },
-  "active_trade": null,
-  "last_state_bar": "2026-12-15T07:50:00+00:00"
+  "active_trade": {
+    "session": "London",
+    "direction": "SELL",
+    "bar_time": "2026-12-15T11:25:00+00:00",
+    "entry_date": "2026-12-15",
+    "entry": 3693.96948,
+    "sl": 3698.163762703421,
+    "tp": 3685.5809145931585
+  },
+  "last_state_bar": "2026-12-15T11:25:00+00:00"
 }
