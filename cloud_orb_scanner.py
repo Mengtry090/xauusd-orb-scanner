@@ -2,7 +2,8 @@
 
 Supports single-pass execution (`--once` for GitHub Actions cron), continuous
 loop execution (`--loop` for local testing), and `--dry-run` verification.
-Pulls live 5m Gold candles (`GC=F`, falling back to `MGC=F`) via yfinance,
+Pulls live real-time Spot `XAU/USD` 5m candles from Twelve Data when
+`TWELVEDATA_API_KEY` is configured (falling back to `yfinance` `GC=F`/`MGC=F`),
 evaluates London and New York Opening Range Breakouts on confirmed closed bars,
 tracks deduplication state in `scanner_state.json`, and sends HTML alerts
 directly to the Telegram Bot API.
@@ -35,6 +36,10 @@ ENV_PATH = BASE_DIR / ".env"
 STATE_PATH = BASE_DIR / "scanner_state.json"
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+TWELVEDATA_API_URL = "https://api.twelvedata.com/time_series"
+TWELVEDATA_SYMBOL = "XAU/USD"
+TWELVEDATA_INTERVAL = "5min"
+TWELVEDATA_OUTPUTSIZE = 120
 TICKER_CANDIDATES = ("GC=F", "MGC=F")
 YF_PERIOD = "5d"
 YF_INTERVAL = "5m"
@@ -123,6 +128,70 @@ def _get_telegram_config() -> tuple[str, str]:
     return bot_token, chat_id
 
 
+def _get_twelvedata_api_key() -> str:
+    """Read optional TWELVEDATA_API_KEY from env (falling back to .env)."""
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH, override=False)
+    return os.getenv("TWELVEDATA_API_KEY", "").strip()
+
+
+def _floor_to_5m(ts: pd.Timestamp) -> pd.Timestamp:
+    """Floor a UTC timestamp to its 5-minute candle open boundary."""
+    return ts.floor("5min")
+
+
+def _fetch_twelvedata_m5_candles(api_key: str, now_ts: pd.Timestamp) -> pd.DataFrame:
+    """Fetch real-time 5m Spot XAU/USD candles from Twelve Data sorted ascending UTC."""
+    params = {
+        "symbol": TWELVEDATA_SYMBOL,
+        "interval": TWELVEDATA_INTERVAL,
+        "outputsize": TWELVEDATA_OUTPUTSIZE,
+        "timezone": "UTC",
+        "apikey": api_key,
+    }
+    with httpx.Client(timeout=15.0) as client:
+        resp = client.get(TWELVEDATA_API_URL, params=params)
+        resp.raise_for_status()
+        payload = resp.json()
+
+    if payload.get("status") != "ok" or not payload.get("values"):
+        msg = payload.get("message") or payload.get("code") or str(payload)
+        raise RuntimeError(f"Twelve Data API error: {msg}")
+
+    df = pd.DataFrame(payload["values"])
+    required = ["datetime", "open", "high", "low", "close"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing columns in Twelve Data response: {missing}")
+
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+    df = df.set_index("datetime")
+    df = df.rename(
+        columns={
+            "open": "Open",
+            "high": "High",
+            "low": "Low",
+            "close": "Close",
+            "volume": "Volume",
+        }
+    )
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df["Volume"] = df["Volume"].fillna(0.0).astype(float)
+
+    # Real-time Spot feed: drop only the currently forming 5-minute candle
+    current_open = _floor_to_5m(now_ts)
+    df = df[df.index < current_open]
+    if len(df) < ATR_PERIOD + 5:
+        raise RuntimeError(f"Insufficient closed Twelve Data bars: {len(df)}")
+    return df
+
+
 def _normalize_yf_df(raw: pd.DataFrame) -> pd.DataFrame:
     """Normalize yfinance DataFrame columns and UTC index."""
     if raw.empty:
@@ -155,7 +224,7 @@ def fetch_closed_m5_candles(
     tickers: tuple[str, ...] = TICKER_CANDIDATES,
     now_utc: Optional[datetime] = None,
 ) -> tuple[pd.DataFrame, str]:
-    """Fetch 5-minute OHLCV candles and exclude any unclosed/forming final bar."""
+    """Fetch closed 5m Gold candles (Twelve Data Spot XAU/USD primary, yfinance fallback)."""
     now_ts = pd.Timestamp(now_utc or datetime.now(timezone.utc))
     if now_ts.tzinfo is None:
         now_ts = now_ts.tz_localize("UTC")
@@ -163,6 +232,17 @@ def fetch_closed_m5_candles(
         now_ts = now_ts.tz_convert("UTC")
 
     last_error: Optional[Exception] = None
+    td_api_key = _get_twelvedata_api_key()
+    if td_api_key:
+        try:
+            df_td = _fetch_twelvedata_m5_candles(td_api_key, now_ts)
+            return df_td, "XAU/USD (Twelve Data)"
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "Twelve Data XAU/USD fetch failed (%s); falling back to yfinance", exc
+            )
+
     for ticker in tickers:
         try:
             raw = yf.download(
@@ -196,7 +276,7 @@ def fetch_closed_m5_candles(
                     break
 
             if len(df) >= ATR_PERIOD + 5:
-                return df, ticker
+                return df, f"{ticker} (yfinance)"
         except Exception as exc:
             last_error = exc
             logger.warning("Feed fetch failed for %s: %s", ticker, exc)
@@ -650,7 +730,11 @@ def get_market_analysis_html(
                 f"(Range: <code>${dev_high - dev_low:.2f}</code>)"
             )
         else:
-            range_line = "<code>Waiting for first closed bar (~10-15m Yahoo CME delay)</code>"
+            range_line = (
+                "<code>Waiting for first closed bar (~10-15m Yahoo CME delay)</code>"
+                if "yfinance" in active_ticker.lower()
+                else "<code>Waiting for first closed 5m ORB bar</code>"
+            )
 
         return "\n".join(
             [
@@ -812,7 +896,7 @@ def run_dry_run() -> int:
     print("=== XAUUSD 5m Cloud ORB Scanner Dry Run ===")
     print(f"Current UTC Time     : {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
     print(f"Session Status       : {_describe_current_session_status(now_utc)}")
-    print(f"Active Ticker        : {active_ticker} (yfinance, {len(df)} closed 5m bars)")
+    print(f"Active Feed          : {active_ticker} ({len(df)} closed 5m bars)")
     print(
         f"Latest Closed Bar    : {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} "
         f"(Close={df['Close'].iloc[-1]:.2f}, ATR14={df['atr14'].iloc[-1]:.2f})"
