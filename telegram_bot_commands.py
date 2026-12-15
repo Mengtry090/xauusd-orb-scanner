@@ -2,6 +2,7 @@
 
 Listens via Telegram Bot API `getUpdates` (restricted strictly to
 `TELEGRAM_CHAT_ID` from `.env`) and responds on demand to:
+- `/signal`, `/position` -> live `get_current_signal_html()` active trade / FLAT report
 - `/status`, `/analyze`, `/orb` -> live `get_market_analysis_html()` report
 - `/help` -> brief command reference
 """
@@ -19,6 +20,7 @@ import httpx
 from cloud_orb_scanner import (
     TELEGRAM_API_BASE,
     _get_telegram_config,
+    get_current_signal_html,
     get_market_analysis_html,
 )
 
@@ -49,6 +51,8 @@ def _help_html() -> str:
         [
             "🤖 <b>XAUUSD 5m ORB Bot Commands</b>",
             "",
+            "• /signal — Active holding signal (entry, PnL, SL/TP) or FLAT status",
+            "• /position — Alias for /signal",
             "• /status — Live market, ORB range, breakout distances, and session slots",
             "• /analyze — Same full live indicator &amp; ORB breakdown",
             "• /orb — Quick alias for live ORB status report",
@@ -107,6 +111,8 @@ def _register_bot_menu(client: httpx.Client, bot_token: str) -> None:
             f"{TELEGRAM_API_BASE}/bot{bot_token}/setMyCommands",
             json={
                 "commands": [
+                    {"command": "signal", "description": "Active trade or FLAT status"},
+                    {"command": "position", "description": "Alias for /signal"},
                     {"command": "status", "description": "Live ORB & market status"},
                     {"command": "analyze", "description": "Live indicator breakdown"},
                     {"command": "orb", "description": "Current Opening Range details"},
@@ -142,7 +148,19 @@ def _handle_update(
         return
 
     cmd = _extract_command(str(msg.get("text") or ""))
-    if cmd in ("/status", "/analyze", "/orb"):
+    if cmd in ("/signal", "/position"):
+        logger.info("Handling %s for authorized chat", cmd)
+        _send_typing(client, bot_token, allowed_chat_id)
+        try:
+            signal_html = get_current_signal_html()
+        except Exception as exc:
+            logger.exception("Signal status check failed for %s", cmd)
+            signal_html = (
+                f"⚠️ <b>Signal Status Error</b>\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+        _send_html_message(client, bot_token, allowed_chat_id, signal_html)
+    elif cmd in ("/status", "/analyze", "/orb"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_typing(client, bot_token, allowed_chat_id)
         try:

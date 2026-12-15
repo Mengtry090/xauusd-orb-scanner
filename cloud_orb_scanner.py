@@ -12,12 +12,14 @@ directly to the Telegram Bot API.
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import logging
 import math
 import os
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -37,9 +39,11 @@ STATE_PATH = BASE_DIR / "scanner_state.json"
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 TWELVEDATA_API_URL = "https://api.twelvedata.com/time_series"
+TWELVEDATA_PRICE_URL = "https://api.twelvedata.com/price"
 TWELVEDATA_SYMBOL = "XAU/USD"
 TWELVEDATA_INTERVAL = "5min"
 TWELVEDATA_OUTPUTSIZE = 120
+GITHUB_REPO = "Mengtry090/xauusd-orb-scanner"
 TICKER_CANDIDATES = ("GC=F", "MGC=F")
 YF_PERIOD = "5d"
 YF_INTERVAL = "5m"
@@ -669,6 +673,252 @@ def _format_active_trade_line(active_trade: Optional[dict[str, Any]]) -> str:
     )
 
 
+def fetch_live_spot_price(now_utc: Optional[datetime] = None) -> tuple[float, str]:
+    """Fetch real-time Spot XAU/USD price from Twelve Data, falling back to last closed bar."""
+    td_api_key = _get_twelvedata_api_key()
+    if td_api_key:
+        try:
+            params = {
+                "symbol": TWELVEDATA_SYMBOL,
+                "apikey": td_api_key,
+            }
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(TWELVEDATA_PRICE_URL, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+            raw_price = payload.get("price")
+            price = float(raw_price) if raw_price is not None else float("nan")
+            if not (math.isfinite(price) and price > 0.0):
+                msg = payload.get("message") or payload.get("code") or str(payload)
+                raise RuntimeError(f"Twelve Data /price error: {msg}")
+            return price, "XAU/USD (Twelve Data Live)"
+        except Exception as exc:
+            logger.warning(
+                "Twelve Data /price failed (%s); falling back to latest closed candle",
+                exc,
+            )
+
+    df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_utc)
+    return float(df_raw["Close"].iloc[-1]), f"{active_ticker} (Last Closed)"
+
+
+def _parse_state_freshness(state: dict[str, Any]) -> tuple[float, int]:
+    """Return comparable (epoch_seconds, sent_signals_count) for state freshness."""
+    sent = state.get("sent_signals") or []
+    sent_count = len(sent) if isinstance(sent, list) else 0
+    ts_raw = state.get("last_state_bar")
+    if not ts_raw and sent_count > 0:
+        ts_raw = str(sent[-1]).split("|", 1)[0]
+    if ts_raw:
+        try:
+            ts = pd.Timestamp(ts_raw)
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            else:
+                ts = ts.tz_convert("UTC")
+            return float(ts.timestamp()), sent_count
+        except Exception:
+            pass
+    return 0.0, sent_count
+
+
+def _fetch_github_state(repo: str = GITHUB_REPO) -> Optional[dict[str, Any]]:
+    """Read scanner_state.json from GitHub via gh CLI without mutating local files."""
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{repo}/contents/scanner_state.json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            logger.warning(
+                "Could not read GitHub scanner_state.json (%s)",
+                proc.stderr.strip() or f"exit {proc.returncode}",
+            )
+            return None
+        payload = json.loads(proc.stdout)
+        encoded = payload.get("content", "")
+        if not encoded:
+            return None
+        decoded = base64.b64decode(encoded).decode("utf-8")
+        data = json.loads(decoded)
+        if not isinstance(data, dict):
+            return None
+        base = _empty_state()
+        base.update(data)
+        return base
+    except Exception as exc:
+        logger.warning("GitHub scanner_state.json sync failed (%s)", exc)
+        return None
+
+
+def _load_latest_state(
+    state_path: Path = STATE_PATH,
+    sync_github: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Load the fresher state between local disk and GitHub (strictly read-only)."""
+    local_state = load_state(state_path)
+    if not sync_github:
+        return local_state, "Local disk"
+
+    remote_state = _fetch_github_state()
+    if remote_state is None:
+        return local_state, "Local disk (GitHub unavailable)"
+
+    if _parse_state_freshness(remote_state) > _parse_state_freshness(local_state):
+        return remote_state, f"GitHub ({GITHUB_REPO})"
+    return local_state, "Local disk (synced)"
+
+
+def _format_last_signal_summary(state: dict[str, Any]) -> str:
+    """Format the most recent recorded signal from state['sent_signals']."""
+    sent = state.get("sent_signals") or []
+    if not sent:
+        return "<code>None recorded yet</code>"
+
+    last_key = str(sent[-1])
+    parts = last_key.split("|")
+    if len(parts) == 3:
+        ts_raw, sess, direction = parts
+        emoji = "🟢" if direction == "BUY" else "🔴"
+        try:
+            ts = pd.Timestamp(ts_raw)
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            else:
+                ts = ts.tz_convert("UTC")
+            ts_fmt = ts.strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            ts_fmt = ts_raw
+        summary = (
+            f"{emoji} <b>{html.escape(direction)}</b> | "
+            f"<code>{html.escape(sess)}</code> | <code>{html.escape(ts_fmt)}</code>"
+        )
+    else:
+        summary = f"<code>{html.escape(last_key)}</code>"
+
+    last_state_bar = state.get("last_state_bar")
+    if last_state_bar:
+        try:
+            lsb_ts = pd.Timestamp(last_state_bar)
+            if lsb_ts.tzinfo is None:
+                lsb_ts = lsb_ts.tz_localize("UTC")
+            else:
+                lsb_ts = lsb_ts.tz_convert("UTC")
+            summary += f" (last update <code>{lsb_ts.strftime('%H:%M UTC')}</code>)"
+        except Exception:
+            pass
+    return summary
+
+
+def get_current_signal_html(
+    now_utc: Optional[datetime] = None,
+    state_path: Path = STATE_PATH,
+    sync_github: bool = True,
+) -> str:
+    """Return read-only Telegram HTML for current active holding signal or FLAT status."""
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+
+    state, state_source = _load_latest_state(state_path, sync_github=sync_github)
+    live_price, price_source = fetch_live_spot_price(now_utc=now_dt)
+
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+    active_trade = state.get("active_trade")
+
+    if isinstance(active_trade, dict):
+        direction = str(active_trade.get("direction", "BUY")).upper()
+        is_buy = direction == "BUY"
+        emoji = "🟢" if is_buy else "🔴"
+        session = str(active_trade.get("session", "?"))
+        entry = float(active_trade.get("entry", 0.0))
+        sl = float(active_trade.get("sl", 0.0))
+        tp = float(active_trade.get("tp", 0.0))
+
+        bar_time_raw = active_trade.get("bar_time")
+        try:
+            entry_ts = pd.Timestamp(bar_time_raw)
+            if entry_ts.tzinfo is None:
+                entry_ts = entry_ts.tz_localize("UTC")
+            else:
+                entry_ts = entry_ts.tz_convert("UTC")
+            entry_time_str = entry_ts.strftime("%Y-%m-%d %H:%M UTC")
+            entry_date = str(
+                active_trade.get("entry_date") or entry_ts.strftime("%Y-%m-%d")
+            )
+        except Exception:
+            entry_time_str = str(bar_time_raw or "Unknown")
+            entry_date = str(
+                active_trade.get("entry_date") or now_dt.strftime("%Y-%m-%d")
+            )
+
+        pnl_oz = (live_price - entry) if is_buy else (entry - live_price)
+        risk = abs(entry - sl)
+        r_mult = (pnl_oz / risk) if risk > 0.0 else 0.0
+        pnl_sign = "+" if pnl_oz >= 0.0 else "-"
+        pnl_str = f"{pnl_sign}${abs(pnl_oz):.2f}/oz ({r_mult:+.2f}R)"
+
+        sl_dist = (live_price - sl) if is_buy else (sl - live_price)
+        tp_dist = (tp - live_price) if is_buy else (live_price - tp)
+        sl_dist_str = (
+            f"${sl_dist:.2f} away"
+            if sl_dist > 0.0
+            else f"BREACHED by ${abs(sl_dist):.2f}"
+        )
+        tp_dist_str = (
+            f"${tp_dist:.2f} remaining"
+            if tp_dist > 0.0
+            else f"REACHED (+${abs(tp_dist):.2f})"
+        )
+
+        try:
+            cutoff_dt = datetime.strptime(entry_date, "%Y-%m-%d").replace(
+                hour=HARD_FLAT_MINUTES // 60,
+                minute=HARD_FLAT_MINUTES % 60,
+                tzinfo=timezone.utc,
+            )
+            if cutoff_dt > now_dt:
+                cutoff_str = f"20:55 UTC ({_format_countdown(cutoff_dt - now_dt)} left)"
+            else:
+                cutoff_str = "20:55 UTC (cutoff reached)"
+        except Exception:
+            cutoff_str = "20:55 UTC"
+
+        return "\n".join(
+            [
+                f"{emoji} <b>XAUUSD 5m ORB — Active {html.escape(direction)} Position</b>",
+                "",
+                f"• <b>Direction:</b> {emoji} <code>{html.escape(direction)}</code>",
+                f"• <b>Session:</b> <code>{html.escape(session)}</code>",
+                f"• <b>Entry Time:</b> <code>{html.escape(entry_time_str)}</code>",
+                f"• <b>Spot Entry Price:</b> <code>${entry:.2f}</code>",
+                f"• <b>Live Spot Price:</b> <code>${live_price:.2f}</code> (<code>{html.escape(price_source)}</code>)",
+                f"• <b>Floating PnL:</b> <code>{html.escape(pnl_str)}</code>",
+                f"• <b>Stop Loss (SL):</b> <code>${sl:.2f}</code> (<code>{html.escape(sl_dist_str)}</code>)",
+                f"• <b>Take Profit (TP):</b> <code>${tp:.2f}</code> (<code>{html.escape(tp_dist_str)}</code>)",
+                f"• <b>Hard Flat Cutoff:</b> <code>{html.escape(cutoff_str)}</code>",
+                f"• <b>State Source:</b> <code>{html.escape(state_source)}</code> | <code>{now_str}</code>",
+            ]
+        )
+
+    return "\n".join(
+        [
+            "⚪ <b>XAUUSD 5m ORB — No Active Holding Signal (FLAT)</b>",
+            "",
+            f"• <b>Time:</b> <code>{now_str}</code>",
+            f"• <b>Session:</b> <code>{html.escape(_describe_current_session_status(now_dt))}</code>",
+            f"• <b>Live Spot XAU/USD:</b> <code>${live_price:.2f}</code> (<code>{html.escape(price_source)}</code>)",
+            f"• <b>Last Recorded Signal:</b> {_format_last_signal_summary(state)}",
+            f"• <b>State Source:</b> <code>{html.escape(state_source)}</code>",
+        ]
+    )
+
+
 def get_market_analysis_html(
     now_utc: Optional[datetime] = None,
     state_path: Path = STATE_PATH,
@@ -685,7 +935,7 @@ def get_market_analysis_html(
 
     df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_dt)
     df = prepare_indicators_and_ranges(df_raw)
-    state = load_state(state_path)
+    state, _ = _load_latest_state(state_path)
 
     latest_ts = df.index[-1]
     latest_close = float(df["Close"].iloc[-1])
