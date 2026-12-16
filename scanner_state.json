@@ -5,7 +5,8 @@
     "2026-12-15T14:00:00Z|NY|SELL",
     "2026-12-15T17:50:00Z|NY|BUY",
     "2026-12-16T07:55:00Z|London|SELL",
-    "2026-12-16T15:55:00Z|NY|SELL"
+    "2026-12-16T15:55:00Z|NY|SELL",
+    "2026-12-16T20:00:00Z|NY|BUY"
   ],
   "session_directions": {
     "2026-12-15|London": [
@@ -20,9 +21,18 @@
       "SELL"
     ],
     "2026-12-16|NY": [
-      "SELL"
+      "SELL",
+      "BUY"
     ]
   },
-  "active_trade": null,
-  "last_state_bar": "2026-12-16T16:10:00+00:00"
+  "active_trade": {
+    "session": "NY",
+    "direction": "BUY",
+    "bar_time": "2026-12-16T20:00:00+00:00",
+    "entry_date": "2026-12-16",
+    "entry": 3649.91341,
+    "sl": 3644.6787590213544,
+    "tp": 3660.3827119572916
+  },
+  "last_state_bar": "2026-12-16T20:00:00+00:00"
 }
