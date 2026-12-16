@@ -25,14 +25,6 @@
       "BUY"
     ]
   },
-  "active_trade": {
-    "session": "NY",
-    "direction": "BUY",
-    "bar_time": "2026-12-16T20:00:00+00:00",
-    "entry_date": "2026-12-16",
-    "entry": 3649.91341,
-    "sl": 3644.6787590213544,
-    "tp": 3660.3827119572916
-  },
-  "last_state_bar": "2026-12-16T20:00:00+00:00"
+  "active_trade": null,
+  "last_state_bar": "2026-12-16T20:10:00+00:00"
 }
