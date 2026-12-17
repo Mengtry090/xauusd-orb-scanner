@@ -4,7 +4,7 @@ Supports single-pass execution (`--once` for GitHub Actions cron), continuous
 loop execution (`--loop` for local testing), and `--dry-run` verification.
 Pulls live real-time Spot `XAU/USD` 5m candles from Twelve Data when
 `TWELVEDATA_API_KEY` is configured (falling back to `yfinance` `GC=F`/`MGC=F`),
-evaluates London and New York Opening Range Breakouts on confirmed closed bars,
+evaluates Asian, London, and New York Opening Range Breakouts on confirmed closed bars,
 tracks deduplication state in `scanner_state.json`, and sends HTML alerts
 directly to the Telegram Bot API.
 """
@@ -58,9 +58,10 @@ MAX_SPIKE_ATR_MULT = 3.0
 MIN_ORB_BARS = 4
 HARD_FLAT_MINUTES = 20 * 60 + 55  # 20:55 UTC
 
-# Active sessions (Asian session skipped by default):
+# Active sessions (Mon-Fri UTC):
 # (name, orb_start_min, orb_end_min, trade_start_min, trade_end_min) in UTC
 ACTIVE_SESSIONS = (
+    ("Asian", 0 * 60, 0 * 60 + 30, 0 * 60 + 30, 6 * 60 + 30),
     ("London", 7 * 60, 7 * 60 + 30, 7 * 60 + 30, 13 * 60),
     ("NY", 13 * 60 + 30, 14 * 60, 14 * 60, 20 * 60 + 30),
 )
@@ -299,7 +300,7 @@ def fetch_closed_m5_candles(
 
 
 def prepare_indicators_and_ranges(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute 14-period Wilder ATR and London/NY Opening Ranges."""
+    """Compute 14-period Wilder ATR and Asian/London/NY Opening Ranges."""
     out = df.copy()
     prev_close = out["Close"].shift(1)
     tr = pd.concat(
@@ -598,7 +599,7 @@ def evaluate_session_bars(
     now_utc: Optional[datetime] = None,
     full_history: bool = False,
 ) -> tuple[list[ORBSignal], list[dict[str, Any]], bool]:
-    """Evaluate closed M5 bars against open-position exits and London/NY ORB rules.
+    """Evaluate closed M5 bars against open-position exits and Asian/London/NY ORB rules.
 
     Returns `(signals_to_send, closed_trades, state_changed)`.
     In `--once` mode (`full_history=False`), scans only bars strictly after
@@ -1037,13 +1038,11 @@ def _describe_current_session_status(now_utc: datetime) -> str:
             return f"{name} ORB Window ({or_s//60:02d}:{or_s%60:02d}-{or_e//60:02d}:{or_e%60:02d} UTC)"
         if tr_s <= mins < tr_e:
             return f"{name} Breakout Window ({tr_s//60:02d}:{tr_s%60:02d}-{tr_e//60:02d}:{tr_e%60:02d} UTC)"
-    if 0 <= mins < 6 * 60 + 30:
-        return "Asian Session (Skipped by Strategy)"
     return "Inter-Session / Rollover Pause"
 
 
 def _next_orb_window(now_utc: datetime) -> tuple[str, datetime]:
-    """Return (session_name, start_datetime_utc) for the next London/NY ORB window."""
+    """Return (session_name, start_datetime_utc) for the next Asian/London/NY ORB window."""
     for day_offset in range(0, 5):
         cand_date = (now_utc + timedelta(days=day_offset)).date()
         if cand_date.weekday() >= 5:
@@ -1078,7 +1077,7 @@ def _format_countdown(delta: timedelta) -> str:
 
 
 def _find_previous_orb_summary(df: pd.DataFrame) -> Optional[dict[str, Any]]:
-    """Return summary dict of the most recent valid London/NY ORB session in df."""
+    """Return summary dict of the most recent valid Asian/London/NY ORB session in df."""
     for k in range(len(df) - 1, -1, -1):
         if not bool(df["is_weekday"].iloc[k]):
             continue
@@ -1540,7 +1539,7 @@ def get_market_analysis_html(
     now_str = now_dt.strftime("%Y-%m-%d %H:%M UTC")
     bar_str = latest_ts.strftime("%Y-%m-%d %H:%M UTC")
 
-    # 1. Inside ORB formation window (07:00-07:30 or 13:30-14:00 UTC)
+    # 1. Inside ORB formation window (00:00-00:30, 07:00-07:30, or 13:30-14:00 UTC)
     if orb_sess is not None:
         sess_name, orb_s, orb_e, _, _ = orb_sess
         orb_mask = (date_strs == today_str) & (df["mins"] >= orb_s) & (df["mins"] < orb_e)
@@ -1575,7 +1574,7 @@ def get_market_analysis_html(
             ]
         )
 
-    # 2. Inside active breakout window (07:30-13:00 or 14:00-20:30 UTC)
+    # 2. Inside active breakout window (00:30-06:30, 07:30-13:00, or 14:00-20:30 UTC)
     if bo_sess is not None:
         sess_name, orb_s, orb_e, tr_s, tr_e = bo_sess
         orb_mask = (date_strs == today_str) & (df["mins"] >= orb_s) & (df["mins"] < orb_e)
@@ -1665,7 +1664,7 @@ def get_market_analysis_html(
             f"(Range ${prev_summary['range']:.2f})</code>"
         )
     else:
-        prev_line = "<code>No completed London/NY ORB found in 5d window</code>"
+        prev_line = "<code>No completed Asian/London/NY ORB found in 5d window</code>"
 
     status_label = _describe_current_session_status(now_dt)
     wait_msg = (
@@ -1759,7 +1758,7 @@ def run_dry_run() -> int:
         print("--- Sample Telegram HTML Payload ---")
         print(sample.format_telegram_html())
     else:
-        print("No valid London/NY session bar with complete ORB range found in 5d window.")
+        print("No valid Asian/London/NY session bar with complete ORB range found in 5d window.")
 
     return 0
 

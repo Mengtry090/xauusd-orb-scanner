@@ -2,8 +2,8 @@ name: XAUUSD 5m ORB Scanner
 
 on:
   schedule:
-    # Offset +1m past every 5m close during London & NY sessions (Mon-Fri UTC)
-    - cron: '1-56/5 7-21 * * 1-5'
+    # Offset +1m past every 5m close during Asian, London & NY sessions (Mon-Fri UTC)
+    - cron: '1-56/5 0-21 * * 1-5'
   workflow_dispatch:
 
 permissions:
