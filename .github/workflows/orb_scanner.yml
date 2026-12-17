@@ -35,14 +35,14 @@ jobs:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
         run: python cloud_orb_scanner.py --once
 
-      - name: Commit updated scanner_state.json if changed
+      - name: Commit updated state and trade history if changed
         run: |
-          if ! git diff --quiet scanner_state.json; then
+          if [ -n "$(git status --porcelain scanner_state.json trade_history.json)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add scanner_state.json
-            git commit -m "chore: update scanner_state.json [skip ci]"
+            git add scanner_state.json trade_history.json
+            git commit -m "chore: update scanner state & trade history [skip ci]"
             git push
           else
-            echo "No scanner_state.json changes to commit."
+            echo "No scanner_state.json or trade_history.json changes to commit."
           fi

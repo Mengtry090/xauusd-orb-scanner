@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 STATE_PATH = BASE_DIR / "scanner_state.json"
+TRADE_HISTORY_PATH = BASE_DIR / "trade_history.json"
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 TWELVEDATA_API_URL = "https://api.twelvedata.com/time_series"
@@ -336,6 +337,21 @@ def prepare_indicators_and_ranges(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _parse_utc_timestamp(raw: Any) -> Optional[pd.Timestamp]:
+    """Parse a timestamp value into a timezone-aware UTC pandas Timestamp."""
+    if not raw:
+        return None
+    try:
+        ts = pd.Timestamp(raw)
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is None:
+            return ts.tz_localize("UTC")
+        return ts.tz_convert("UTC")
+    except Exception:
+        return None
+
+
 def _empty_state() -> dict[str, Any]:
     """Return clean initial state dictionary."""
     return {
@@ -352,6 +368,8 @@ def _normalize_state_dict(data: Any) -> Optional[dict[str, Any]]:
         return None
     base = _empty_state()
     base.update(data)
+    if base.get("active_trade") is None and isinstance(data.get("position"), dict):
+        base["active_trade"] = data["position"]
     return base
 
 
@@ -393,37 +411,185 @@ def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
     return True
 
 
+def _normalize_trade_history(data: Any) -> Optional[list[dict[str, Any]]]:
+    """Validate and normalize parsed trade_history.json payload into a list of dicts."""
+    if isinstance(data, dict) and isinstance(data.get("trades"), list):
+        items = data["trades"]
+    elif isinstance(data, list):
+        items = data
+    else:
+        return None
+    return [dict(item) for item in items if isinstance(item, dict)]
+
+
+def load_trade_history(path: Path = TRADE_HISTORY_PATH) -> list[dict[str, Any]]:
+    """Load persisted closed trade history JSON if present."""
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        normalized = _normalize_trade_history(data)
+        return normalized if normalized is not None else []
+    except Exception as exc:
+        logger.warning("Could not parse %s (%s); starting empty trade history", path, exc)
+        return []
+
+
+def save_trade_history(
+    history: list[dict[str, Any]],
+    path: Path = TRADE_HISTORY_PATH,
+) -> bool:
+    """Persist closed trade history to disk only if contents changed."""
+    new_json = json.dumps(history, indent=2) + "\n"
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == new_json:
+                return False
+        except OSError:
+            pass
+
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(new_json, encoding="utf-8")
+    tmp_path.replace(path)
+    return True
+
+
+def _trade_dedup_key(trade: dict[str, Any]) -> tuple[str, str, str]:
+    """Return idempotency key for a closed trade record."""
+    return (
+        str(trade.get("entry_time") or trade.get("bar_time") or ""),
+        str(trade.get("session") or ""),
+        str(trade.get("direction") or "").upper(),
+    )
+
+
+def append_closed_trades(
+    history: list[dict[str, Any]],
+    closed_trades: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Append unseen closed trade records; returns (updated_history, newly_added)."""
+    updated = list(history)
+    seen = {_trade_dedup_key(t) for t in updated}
+    added: list[dict[str, Any]] = []
+    for trade in closed_trades:
+        key = _trade_dedup_key(trade)
+        if key not in seen:
+            seen.add(key)
+            updated.append(trade)
+            added.append(trade)
+    return updated, added
+
+
+def _compute_trade_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute aggregate trade outcome metrics from closed trade records."""
+    total = len(trades)
+    wins = sum(1 for t in trades if str(t.get("result", "")).upper() == "TP")
+    losses = sum(1 for t in trades if str(t.get("result", "")).upper() == "SL")
+    flats = sum(1 for t in trades if str(t.get("result", "")).upper() == "FLAT")
+
+    pnls = [float(t.get("pnl_oz", 0.0)) for t in trades]
+    rs = [float(t.get("r_multiple", 0.0)) for t in trades]
+    gross_profit = sum(p for p in pnls if p > 0.0)
+    gross_loss = abs(sum(p for p in pnls if p < 0.0))
+    net_pnl_oz = sum(pnls)
+    total_r = sum(rs)
+    win_rate = (wins / total) * 100.0 if total > 0 else 0.0
+    if gross_loss > 0.0:
+        profit_factor: Optional[float] = gross_profit / gross_loss
+    elif gross_profit > 0.0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = 0.0 if total > 0 else None
+
+    return {
+        "total": total,
+        "wins": wins,
+        "losses": losses,
+        "flats": flats,
+        "win_rate": win_rate,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "profit_factor": profit_factor,
+        "net_pnl_oz": net_pnl_oz,
+        "total_r": total_r,
+    }
+
+
 def _update_active_trade(
     active_trade: Optional[dict[str, Any]],
     bar_ts: pd.Timestamp,
-    bar_open: float,
     bar_high: float,
     bar_low: float,
+    bar_close: float,
     mins: int,
-) -> tuple[Optional[dict[str, Any]], bool]:
-    """Advance virtual trade state on closed bar; returns (new_trade, did_close)."""
-    if active_trade is None:
-        return None, False
-    entry_ts = pd.Timestamp(active_trade["bar_time"])
-    if bar_ts <= entry_ts:
-        return active_trade, False
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Advance virtual trade state on a closed bar; returns (new_trade, closed_record)."""
+    if not isinstance(active_trade, dict):
+        return None, None
+    entry_ts = _parse_utc_timestamp(active_trade.get("bar_time") or active_trade.get("entry_time"))
+    if entry_ts is None or bar_ts <= entry_ts:
+        return active_trade, None
 
-    direction = active_trade["direction"]
+    direction = str(active_trade.get("direction", "BUY")).upper()
+    session = str(active_trade.get("session", "?"))
+    entry = float(active_trade["entry"])
     sl = float(active_trade["sl"])
     tp = float(active_trade["tp"])
-    entry_date = active_trade["entry_date"]
+    entry_date = str(active_trade.get("entry_date") or entry_ts.strftime("%Y-%m-%d"))
     bar_date = bar_ts.strftime("%Y-%m-%d")
 
-    if mins >= HARD_FLAT_MINUTES or bar_date > entry_date:
-        logger.info("Virtual trade closed (HARD_FLAT_2055 at %.2f)", bar_open)
-        return None, True
-    if (bar_low <= sl) if direction == "BUY" else (bar_high >= sl):
-        logger.info("Virtual trade closed (SL %.2f hit)", sl)
-        return None, True
-    if (bar_high >= tp) if direction == "BUY" else (bar_low <= tp):
-        logger.info("Virtual trade closed (TP %.2f hit)", tp)
-        return None, True
-    return active_trade, False
+    result: Optional[str] = None
+    exit_price: Optional[float] = None
+
+    if bar_date > entry_date:
+        # Missed EOD cutoff on entry_date; close immediately at first available close
+        result, exit_price = "FLAT", bar_close
+    elif direction == "BUY":
+        if bar_low <= sl:
+            result, exit_price = "SL", sl
+        elif bar_high >= tp:
+            result, exit_price = "TP", tp
+        elif mins >= HARD_FLAT_MINUTES:
+            result, exit_price = "FLAT", bar_close
+    else:
+        if bar_high >= sl:
+            result, exit_price = "SL", sl
+        elif bar_low <= tp:
+            result, exit_price = "TP", tp
+        elif mins >= HARD_FLAT_MINUTES:
+            result, exit_price = "FLAT", bar_close
+
+    if result is None or exit_price is None:
+        return active_trade, None
+
+    sign = 1.0 if direction == "BUY" else -1.0
+    pnl_oz = sign * (exit_price - entry)
+    risk = abs(entry - sl)
+    r_multiple = (pnl_oz / risk) if risk > 0.0 else 0.0
+
+    logger.info(
+        "Virtual trade closed (%s %s %s at %.2f | PnL=%+.2f/oz | %+.2fR)",
+        result,
+        direction,
+        session,
+        exit_price,
+        pnl_oz,
+        r_multiple,
+    )
+    closed_record = {
+        "session": session,
+        "direction": direction,
+        "entry_time": entry_ts.isoformat(),
+        "exit_time": bar_ts.isoformat(),
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+        "exit_price": exit_price,
+        "result": result,
+        "pnl_oz": round(pnl_oz, 2),
+        "r_multiple": round(r_multiple, 2),
+    }
+    return None, closed_record
 
 
 def evaluate_session_bars(
@@ -431,16 +597,16 @@ def evaluate_session_bars(
     state: dict[str, Any],
     now_utc: Optional[datetime] = None,
     full_history: bool = False,
-) -> tuple[list[ORBSignal], bool]:
-    """Evaluate closed M5 bars against London & NY ORB rules.
+) -> tuple[list[ORBSignal], list[dict[str, Any]], bool]:
+    """Evaluate closed M5 bars against open-position exits and London/NY ORB rules.
 
-    Returns `(signals_to_send, state_changed)`.
+    Returns `(signals_to_send, closed_trades, state_changed)`.
     In `--once` mode (`full_history=False`), scans only bars strictly after
-    `last_state_bar` within the current UTC day (or recent SIGNAL_MAX_AGE_MINUTES
-    window) so `scanner_state.json` only changes when a trade opens or closes.
+    `last_state_bar` within the current UTC day (or since an open trade's entry
+    timestamp) so `scanner_state.json` only changes when a trade opens or closes.
     """
     if len(df) < 2:
-        return [], False
+        return [], [], False
 
     now_ts = pd.Timestamp(now_utc or datetime.now(timezone.utc))
     if now_ts.tzinfo is None:
@@ -453,21 +619,27 @@ def evaluate_session_bars(
         k: list(v) for k, v in state.get("session_directions", {}).items()
     }
     active_trade: Optional[dict[str, Any]] = state.get("active_trade")
-    last_state_bar_str = state.get("last_state_bar")
-    last_state_ts = pd.Timestamp(last_state_bar_str) if last_state_bar_str else None
+    last_state_ts = _parse_utc_timestamp(state.get("last_state_bar"))
+    today_str = now_ts.strftime("%Y-%m-%d")
 
     if full_history:
         start_idx = 1
     else:
-        today_str = now_ts.strftime("%Y-%m-%d")
         mask = df.index.strftime("%Y-%m-%d") == today_str
+        if isinstance(active_trade, dict):
+            entry_ts_open = _parse_utc_timestamp(
+                active_trade.get("bar_time") or active_trade.get("entry_time")
+            )
+            if entry_ts_open is not None:
+                mask = mask | (df.index > entry_ts_open)
         if last_state_ts is not None:
             mask = mask & (df.index > last_state_ts)
         if not mask.any():
-            return [], False
-        start_idx = max(1, int(np.argmax(mask)))
+            return [], [], False
+        start_idx = int(np.argmax(mask))
 
     signals: list[ORBSignal] = []
+    closed_trades: list[dict[str, Any]] = []
     state_changed = False
 
     for k in range(start_idx, len(df)):
@@ -476,22 +648,24 @@ def evaluate_session_bars(
         bar_high = float(df["High"].iloc[k])
         bar_low = float(df["Low"].iloc[k])
         bar_close = float(df["Close"].iloc[k])
-        prev_close = float(df["Close"].iloc[k - 1])
         atr_val = float(df["atr14"].iloc[k])
         mins = int(df["mins"].iloc[k])
         is_wk = bool(df["is_weekday"].iloc[k])
         day_str = bar_ts.strftime("%Y-%m-%d")
 
-        active_trade, did_close = _update_active_trade(
-            active_trade, bar_ts, bar_open, bar_high, bar_low, mins
+        active_trade, closed_record = _update_active_trade(
+            active_trade, bar_ts, bar_high, bar_low, bar_close, mins
         )
-        if did_close:
+        if closed_record is not None:
+            closed_trades.append(closed_record)
             state["last_state_bar"] = bar_ts.isoformat()
             state_changed = True
 
         bar_range = bar_high - bar_low
         if (
-            active_trade is None
+            k >= 1
+            and (full_history or day_str == today_str)
+            and active_trade is None
             and is_wk
             and mins < HARD_FLAT_MINUTES
             and math.isfinite(atr_val)
@@ -499,6 +673,7 @@ def evaluate_session_bars(
             and bar_range > 0.0
             and bar_range <= MAX_SPIKE_ATR_MULT * atr_val
         ):
+            prev_close = float(df["Close"].iloc[k - 1])
             for sess_name, _, _, tr_start, tr_end in ACTIVE_SESSIONS:
                 if not (tr_start <= mins < tr_end):
                     continue
@@ -573,7 +748,63 @@ def evaluate_session_bars(
     state["sent_signals"] = sorted(sent_set)
     state["session_directions"] = sess_dirs
     state["active_trade"] = active_trade
-    return signals, state_changed
+    return signals, closed_trades, state_changed
+
+
+def format_exit_telegram_html(
+    trade: dict[str, Any],
+    history: list[dict[str, Any]],
+) -> str:
+    """Format a closed-trade Telegram HTML exit alert with live Win Rate."""
+    result = str(trade.get("result", "FLAT")).upper()
+    if result == "TP":
+        header = "✅ <b>TP HIT — XAUUSD 5m ORB</b>"
+    elif result == "SL":
+        header = "❌ <b>SL HIT — XAUUSD 5m ORB</b>"
+    else:
+        header = "⏹ <b>HARD FLAT — XAUUSD 5m ORB</b>"
+
+    direction = str(trade.get("direction", "BUY")).upper()
+    dir_emoji = "🟢" if direction == "BUY" else "🔴"
+    session = str(trade.get("session", "?"))
+    entry = float(trade.get("entry", 0.0))
+    exit_px = float(trade.get("exit_price", 0.0))
+    pnl_oz = float(trade.get("pnl_oz", 0.0))
+    r_mult = float(trade.get("r_multiple", 0.0))
+
+    entry_ts = _parse_utc_timestamp(trade.get("entry_time"))
+    exit_ts = _parse_utc_timestamp(trade.get("exit_time"))
+    if entry_ts is not None and exit_ts is not None and exit_ts >= entry_ts:
+        duration_str = _format_countdown(exit_ts - entry_ts)
+        exit_time_str = exit_ts.strftime("%Y-%m-%d %H:%M UTC")
+    else:
+        duration_str = "N/A"
+        exit_time_str = str(trade.get("exit_time") or "N/A")
+
+    pnl_sign = "+" if pnl_oz >= 0.0 else "-"
+    pnl_str = f"{pnl_sign}${abs(pnl_oz):.2f}/oz"
+    r_str = f"{r_mult:+.2f}R"
+
+    stats = _compute_trade_stats(history)
+    wr_str = f"{stats['win_rate']:.1f}% ({stats['wins']}W / {stats['losses']}L"
+    if stats["flats"] > 0:
+        wr_str += f" / {stats['flats']}F"
+    wr_str += ")"
+
+    return "\n".join(
+        [
+            header,
+            "",
+            f"• <b>Direction:</b> {dir_emoji} <code>{html.escape(direction)}</code>",
+            f"• <b>Session:</b> <code>{html.escape(session)}</code>",
+            f"• <b>Entry:</b> <code>${entry:.2f}</code>",
+            f"• <b>Exit:</b> <code>${exit_px:.2f}</code>",
+            f"• <b>Duration:</b> <code>{html.escape(duration_str)}</code> (<code>{html.escape(exit_time_str)}</code>)",
+            f"• <b>PnL:</b> <code>{html.escape(pnl_str)}</code>",
+            f"• <b>R-Multiple:</b> <code>{html.escape(r_str)}</code>",
+            f"• <b>Live Win Rate:</b> <code>{html.escape(wr_str)}</code>",
+        ]
+    )
 
 
 def send_telegram_alert(html_text: str, bot_token: str, chat_id: str) -> dict[str, Any]:
@@ -737,11 +968,12 @@ def _parse_state_freshness(state: dict[str, Any]) -> tuple[float, int]:
     return 0.0, sent_count
 
 
-def _fetch_github_state(
+def _fetch_github_json(
+    filename: str,
     repo: str = GITHUB_REPO,
     branch: str = "main",
-) -> Optional[dict[str, Any]]:
-    """Read scanner_state.json from GitHub via HTTPS without local CLI dependencies.
+) -> Optional[Any]:
+    """Read a JSON file from GitHub via HTTPS without local CLI dependencies.
 
     Uses GitHub Contents API when ``GITHUB_TOKEN`` (or ``GH_TOKEN``) is set
     (required for private repositories and free of raw CDN lag), and falls back
@@ -749,12 +981,12 @@ def _fetch_github_state(
     """
     token = _get_github_token()
     base_headers = {"User-Agent": "xauusd-orb-scanner"}
-    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/scanner_state.json"
+    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{filename}"
 
     try:
         with httpx.Client(timeout=10.0) as client:
             if token:
-                api_url = f"https://api.github.com/repos/{repo}/contents/scanner_state.json"
+                api_url = f"https://api.github.com/repos/{repo}/contents/{filename}"
                 api_headers = {
                     **base_headers,
                     "Accept": "application/vnd.github+json",
@@ -767,26 +999,139 @@ def _fetch_github_state(
                     encoded = payload.get("content", "")
                     if encoded:
                         decoded = base64.b64decode(encoded).decode("utf-8")
-                        return _normalize_state_dict(json.loads(decoded))
+                        return json.loads(decoded)
                 logger.warning(
-                    "GitHub Contents API returned HTTP %s for scanner_state.json",
+                    "GitHub Contents API returned HTTP %s for %s",
                     resp.status_code,
+                    filename,
                 )
 
             raw_headers = {**base_headers, "Cache-Control": "no-cache"}
             resp = client.get(raw_url, headers=raw_headers)
             if resp.status_code == 200:
-                return _normalize_state_dict(resp.json())
+                return resp.json()
 
             logger.warning(
-                "Could not read GitHub scanner_state.json (HTTP %s%s)",
+                "Could not read GitHub %s (HTTP %s%s)",
+                filename,
                 resp.status_code,
                 "; set GITHUB_TOKEN if repository is private" if not token else "",
             )
             return None
     except Exception as exc:
-        logger.warning("GitHub scanner_state.json sync failed (%s)", exc)
+        logger.warning("GitHub %s sync failed (%s)", filename, exc)
         return None
+
+
+def _fetch_github_state(
+    repo: str = GITHUB_REPO,
+    branch: str = "main",
+) -> Optional[dict[str, Any]]:
+    """Read scanner_state.json from GitHub via HTTPS."""
+    data = _fetch_github_json("scanner_state.json", repo=repo, branch=branch)
+    return _normalize_state_dict(data) if data is not None else None
+
+
+def _fetch_github_trade_history(
+    repo: str = GITHUB_REPO,
+    branch: str = "main",
+) -> Optional[list[dict[str, Any]]]:
+    """Read trade_history.json from GitHub via HTTPS."""
+    data = _fetch_github_json("trade_history.json", repo=repo, branch=branch)
+    return _normalize_trade_history(data) if data is not None else None
+
+
+def _parse_history_freshness(history: list[dict[str, Any]]) -> tuple[int, float]:
+    """Return comparable (trade_count, latest_exit_epoch) for history freshness."""
+    if not history:
+        return 0, 0.0
+    last_ts = _parse_utc_timestamp(
+        history[-1].get("exit_time") or history[-1].get("entry_time")
+    )
+    return len(history), float(last_ts.timestamp()) if last_ts is not None else 0.0
+
+
+def _load_latest_trade_history(
+    history_path: Path = TRADE_HISTORY_PATH,
+    sync_github: bool = True,
+) -> tuple[list[dict[str, Any]], str]:
+    """Load the fresher trade history between local disk and GitHub (read-only)."""
+    local_history = load_trade_history(history_path)
+    if not sync_github:
+        return local_history, "Local disk"
+
+    remote_history = _fetch_github_trade_history()
+    if remote_history is None:
+        return local_history, "Local disk (GitHub unavailable)"
+
+    if _parse_history_freshness(remote_history) >= _parse_history_freshness(local_history):
+        return remote_history, f"GitHub ({GITHUB_REPO})"
+    return local_history, "Local disk (synced)"
+
+
+def get_stats_html(
+    history_path: Path = TRADE_HISTORY_PATH,
+    sync_github: bool = True,
+) -> str:
+    """Return read-only Telegram HTML performance stats from trade_history.json."""
+    trades, source = _load_latest_trade_history(history_path, sync_github=sync_github)
+    stats = _compute_trade_stats(trades)
+
+    if stats["total"] == 0:
+        return "\n".join(
+            [
+                "📊 <b>XAUUSD 5m ORB — Performance Stats</b>",
+                "",
+                "• <b>Total Closed Trades:</b> <code>0</code> (<code>0 TP | 0 SL | 0 FLAT</code>)",
+                "• <b>Win Rate:</b> <code>N/A</code> | <b>Profit Factor:</b> <code>N/A</code>",
+                "• <b>Net PnL:</b> <code>$0.00/oz (0.00R)</code>",
+                f"• <b>Source:</b> <code>{html.escape(source)}</code>",
+                "",
+                "<i>No closed trades recorded yet. Stats will populate after the first trade hits TP, SL, or 20:55 UTC Hard Flat.</i>",
+            ]
+        )
+
+    pf = stats["profit_factor"]
+    if pf is None:
+        pf_str = "N/A"
+    elif math.isinf(pf):
+        pf_str = "∞"
+    else:
+        pf_str = f"{pf:.2f}"
+
+    net_pnl = stats["net_pnl_oz"]
+    pnl_sign = "+" if net_pnl >= 0.0 else "-"
+    net_pnl_str = f"{pnl_sign}${abs(net_pnl):.2f}/oz ({stats['total_r']:+.2f}R)"
+
+    lines = [
+        "📊 <b>XAUUSD 5m ORB — Performance Stats</b>",
+        "",
+        (
+            f"• <b>Total Closed Trades:</b> <code>{stats['total']}</code> "
+            f"(<code>{stats['wins']} TP | {stats['losses']} SL | {stats['flats']} FLAT</code>)"
+        ),
+        f"• <b>Win Rate:</b> <code>{stats['win_rate']:.1f}%</code> | <b>Profit Factor:</b> <code>{pf_str}</code>",
+        f"• <b>Net PnL:</b> <code>{html.escape(net_pnl_str)}</code>",
+        f"• <b>Source:</b> <code>{html.escape(source)}</code>",
+        "",
+        "<b>Last 5 Closed Trades:</b>",
+    ]
+
+    for trade in reversed(trades[-5:]):
+        res = str(trade.get("result", "FLAT")).upper()
+        res_emoji = "✅" if res == "TP" else ("❌" if res == "SL" else "⏹")
+        ts = _parse_utc_timestamp(trade.get("exit_time") or trade.get("entry_time"))
+        date_str = ts.strftime("%Y-%m-%d") if ts is not None else str(trade.get("exit_time") or "?")[:10]
+        sess = str(trade.get("session", "?"))
+        direction = str(trade.get("direction", "?")).upper()
+        r_val = float(trade.get("r_multiple", 0.0))
+        lines.append(
+            f"• {res_emoji} <code>{html.escape(date_str)}</code> | "
+            f"<code>{html.escape(sess)}</code> <code>{html.escape(direction)}</code> | "
+            f"<b>{html.escape(res)}</b> (<code>{r_val:+.2f}R</code>)"
+        )
+
+    return "\n".join(lines)
 
 
 def _load_latest_state(
@@ -1157,7 +1502,9 @@ def run_dry_run() -> int:
     df = prepare_indicators_and_ranges(df_raw)
 
     sim_state = _empty_state()
-    hist_signals, _ = evaluate_session_bars(df, sim_state, now_utc=now_utc, full_history=True)
+    hist_signals, hist_closed, _ = evaluate_session_bars(
+        df, sim_state, now_utc=now_utc, full_history=True
+    )
 
     latest_sess_row = None
     latest_sess_name = None
@@ -1223,7 +1570,10 @@ def run_dry_run() -> int:
     return 0
 
 
-def run_once(state_path: Path = STATE_PATH) -> int:
+def run_once(
+    state_path: Path = STATE_PATH,
+    history_path: Path = TRADE_HISTORY_PATH,
+) -> int:
     """Single-pass execution for GitHub Actions cron / manual dispatch."""
     now_utc = datetime.now(timezone.utc)
     bot_token, chat_id = _get_telegram_config()
@@ -1234,19 +1584,41 @@ def run_once(state_path: Path = STATE_PATH) -> int:
     df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_utc)
     df = prepare_indicators_and_ranges(df_raw)
     state = load_state(state_path)
-    signals, state_changed = evaluate_session_bars(
+    history = load_trade_history(history_path)
+    signals, closed_trades, state_changed = evaluate_session_bars(
         df, state, now_utc=now_utc, full_history=False
     )
+
+    running_history, newly_closed = append_closed_trades(history, closed_trades)
+    if newly_closed:
+        progressive_history = list(history)
+        for closed_trade in newly_closed:
+            progressive_history.append(closed_trade)
+            exit_html = format_exit_telegram_html(closed_trade, progressive_history)
+            resp = send_telegram_alert(exit_html, bot_token, chat_id)
+            msg_id = resp.get("result", {}).get("message_id")
+            logger.info(
+                "Sent exit Telegram alert [%s %s %s] ticker=%s msg_id=%s",
+                closed_trade["result"],
+                closed_trade["session"],
+                closed_trade["direction"],
+                active_ticker,
+                msg_id,
+            )
 
     for sig in signals:
         resp = send_telegram_alert(sig.format_telegram_html(), bot_token, chat_id)
         msg_id = resp.get("result", {}).get("message_id")
         logger.info("Sent Telegram alert [%s] ticker=%s msg_id=%s", sig.key, active_ticker, msg_id)
 
+    if newly_closed:
+        hist_written = save_trade_history(running_history, history_path)
+        logger.info("Trade history updated in %s (written=%s)", history_path.name, hist_written)
+
     if state_changed:
         written = save_state(state, state_path)
         logger.info("State updated in %s (written=%s)", state_path.name, written)
-    else:
+    elif not newly_closed:
         logger.info(
             "Scan complete | ticker=%s | session=%s | latest_closed=%s | signals=0 | state_unchanged=True",
             active_ticker,

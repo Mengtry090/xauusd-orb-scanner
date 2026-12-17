@@ -4,6 +4,7 @@ Listens via Telegram Bot API `getUpdates` (restricted strictly to
 `TELEGRAM_CHAT_ID` from `.env`) and responds on demand to:
 - `/signal`, `/position` -> live `get_current_signal_html()` active trade / FLAT report
 - `/status`, `/analyze`, `/orb` -> live `get_market_analysis_html()` report
+- `/stats`, `/perf` -> live `get_stats_html()` closed-trade performance report
 - `/help` -> brief command reference
 """
 
@@ -26,6 +27,7 @@ from cloud_orb_scanner import (
     _get_telegram_config,
     get_current_signal_html,
     get_market_analysis_html,
+    get_stats_html,
 )
 
 POLL_TIMEOUT_SECONDS = 30
@@ -102,10 +104,9 @@ def _help_html() -> str:
         [
             "🤖 <b>XAUUSD 5m ORB Bot Commands</b>",
             "",
-            "• /signal — Active holding signal (entry, PnL, SL/TP) or FLAT status",
-            "• /position — Alias for /signal",
             "• /status — Live market, ORB range, breakout distances, and session slots",
-            "• /analyze — Same full live indicator &amp; ORB breakdown",
+            "• /signal — Active holding signal (entry, PnL, SL/TP) or FLAT status",
+            "• /stats — Performance summary (Win Rate, Profit Factor, Net PnL, last 5 trades)",
             "• /orb — Quick alias for live ORB status report",
             "• /help — Show this command list",
         ]
@@ -162,10 +163,10 @@ def _register_bot_menu(client: httpx.Client, bot_token: str) -> None:
             f"{TELEGRAM_API_BASE}/bot{bot_token}/setMyCommands",
             json={
                 "commands": [
-                    {"command": "signal", "description": "Active trade or FLAT status"},
-                    {"command": "position", "description": "Alias for /signal"},
                     {"command": "status", "description": "Live ORB & market status"},
-                    {"command": "analyze", "description": "Live indicator breakdown"},
+                    {"command": "signal", "description": "Active trade or FLAT status"},
+                    {"command": "stats", "description": "Performance stats & recent trades"},
+                    {"command": "perf", "description": "Alias for /stats"},
                     {"command": "orb", "description": "Current Opening Range details"},
                     {"command": "help", "description": "List available commands"},
                 ]
@@ -223,6 +224,18 @@ def _handle_update(
                 f"<code>{html.escape(str(exc))}</code>"
             )
         _send_html_message(client, bot_token, allowed_chat_id, report_html)
+    elif cmd in ("/stats", "/perf"):
+        logger.info("Handling %s for authorized chat", cmd)
+        _send_typing(client, bot_token, allowed_chat_id)
+        try:
+            stats_html = get_stats_html()
+        except Exception as exc:
+            logger.exception("Stats report failed for %s", cmd)
+            stats_html = (
+                f"⚠️ <b>Stats Error</b>\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+        _send_html_message(client, bot_token, allowed_chat_id, stats_html)
     elif cmd in ("/help", "/start"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_html_message(client, bot_token, allowed_chat_id, _help_html())
