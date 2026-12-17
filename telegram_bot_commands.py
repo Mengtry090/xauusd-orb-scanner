@@ -10,9 +10,13 @@ Listens via Telegram Bot API `getUpdates` (restricted strictly to
 from __future__ import annotations
 
 import html
+import json
 import logging
+import os
 import signal
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
@@ -36,6 +40,53 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_bot_commands")
 
 _STOP_REQUESTED = False
+
+
+class _HealthCheckHandler(BaseHTTPRequestHandler):
+    """Minimal HTTP health-check handler for cloud container platforms."""
+
+    def _write_json(self, status_code: int, payload: dict[str, str], send_body: bool) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def _handle(self, send_body: bool) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/health"):
+            self._write_json(200, {"status": "ok"}, send_body=send_body)
+        else:
+            self._write_json(404, {"status": "not_found"}, send_body=send_body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        """Respond to GET / and /health checks."""
+        self._handle(send_body=True)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        """Respond to HEAD / and /health probes."""
+        self._handle(send_body=False)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Suppress noisy per-probe access logs."""
+        return
+
+
+def _start_health_server() -> ThreadingHTTPServer:
+    """Start background HTTP health-check server on 0.0.0.0:$PORT (default 8080)."""
+    port_str = os.environ.get("PORT", "8080").strip() or "8080"
+    port = int(port_str)
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthCheckHandler)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        name="health-check-server",
+        daemon=True,
+    )
+    thread.start()
+    logger.info("Health-check HTTP server listening on 0.0.0.0:%s", port)
+    return server
 
 
 def _handle_stop_signal(signum: int, _frame: Any) -> None:
@@ -187,43 +238,48 @@ def run_polling() -> int:
         logger.error("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in environment/.env")
         return 1
 
+    health_server = _start_health_server()
     offset: int | None = None
     timeout_cfg = httpx.Timeout(POLL_TIMEOUT_SECONDS + 15.0, connect=10.0)
-    with httpx.Client(timeout=timeout_cfg) as client:
-        _register_bot_menu(client, bot_token)
-        logger.info("Telegram command listener started (authorized chat_id=%s)", chat_id)
+    try:
+        with httpx.Client(timeout=timeout_cfg) as client:
+            _register_bot_menu(client, bot_token)
+            logger.info("Telegram command listener started (authorized chat_id=%s)", chat_id)
 
-        while not _STOP_REQUESTED:
-            try:
-                params: dict[str, Any] = {
-                    "timeout": POLL_TIMEOUT_SECONDS,
-                    "allowed_updates": ["message"],
-                }
-                if offset is not None:
-                    params["offset"] = offset
+            while not _STOP_REQUESTED:
+                try:
+                    params: dict[str, Any] = {
+                        "timeout": POLL_TIMEOUT_SECONDS,
+                        "allowed_updates": ["message"],
+                    }
+                    if offset is not None:
+                        params["offset"] = offset
 
-                resp = client.post(
-                    f"{TELEGRAM_API_BASE}/bot{bot_token}/getUpdates",
-                    json=params,
-                )
-                data = resp.json()
-                if resp.status_code >= 400 or not data.get("ok", False):
-                    raise RuntimeError(
-                        f"getUpdates error ({resp.status_code}): "
-                        f"{data.get('description', resp.text)}"
+                    resp = client.post(
+                        f"{TELEGRAM_API_BASE}/bot{bot_token}/getUpdates",
+                        json=params,
                     )
+                    data = resp.json()
+                    if resp.status_code >= 400 or not data.get("ok", False):
+                        raise RuntimeError(
+                            f"getUpdates error ({resp.status_code}): "
+                            f"{data.get('description', resp.text)}"
+                        )
 
-                for upd in data.get("result", []):
-                    upd_id = upd.get("update_id")
-                    if isinstance(upd_id, int):
-                        offset = upd_id + 1
-                    _handle_update(client, bot_token, chat_id, upd)
+                    for upd in data.get("result", []):
+                        upd_id = upd.get("update_id")
+                        if isinstance(upd_id, int):
+                            offset = upd_id + 1
+                        _handle_update(client, bot_token, chat_id, upd)
 
-            except Exception as exc:
-                if _STOP_REQUESTED:
-                    break
-                logger.warning("Polling error (%s); retrying in %ss...", exc, RETRY_SLEEP_SECONDS)
-                time.sleep(RETRY_SLEEP_SECONDS)
+                except Exception as exc:
+                    if _STOP_REQUESTED:
+                        break
+                    logger.warning("Polling error (%s); retrying in %ss...", exc, RETRY_SLEEP_SECONDS)
+                    time.sleep(RETRY_SLEEP_SECONDS)
+    finally:
+        health_server.shutdown()
+        health_server.server_close()
 
     logger.info("Telegram command listener stopped cleanly.")
     return 0

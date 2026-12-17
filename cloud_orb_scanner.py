@@ -19,7 +19,6 @@ import logging
 import math
 import os
 import signal
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -123,10 +122,15 @@ class ORBSignal:
         )
 
 
-def _get_telegram_config() -> tuple[str, str]:
-    """Read TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env (falling back to .env)."""
+def _load_env_file() -> None:
+    """Load local .env file if present without overriding container env vars."""
     if ENV_PATH.exists():
         load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+
+def _get_telegram_config() -> tuple[str, str]:
+    """Read TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env (falling back to .env)."""
+    _load_env_file()
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     return bot_token, chat_id
@@ -134,9 +138,14 @@ def _get_telegram_config() -> tuple[str, str]:
 
 def _get_twelvedata_api_key() -> str:
     """Read optional TWELVEDATA_API_KEY from env (falling back to .env)."""
-    if ENV_PATH.exists():
-        load_dotenv(dotenv_path=ENV_PATH, override=False)
+    _load_env_file()
     return os.getenv("TWELVEDATA_API_KEY", "").strip()
+
+
+def _get_github_token() -> str:
+    """Read optional GITHUB_TOKEN (or GH_TOKEN) from env (falling back to .env)."""
+    _load_env_file()
+    return (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
 
 
 def _floor_to_5m(ts: pd.Timestamp) -> pd.Timestamp:
@@ -337,17 +346,23 @@ def _empty_state() -> dict[str, Any]:
     }
 
 
+def _normalize_state_dict(data: Any) -> Optional[dict[str, Any]]:
+    """Validate and merge a parsed state JSON object into the default schema."""
+    if not isinstance(data, dict):
+        return None
+    base = _empty_state()
+    base.update(data)
+    return base
+
+
 def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
     """Load persisted state JSON if present."""
     if not path.exists():
         return _empty_state()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return _empty_state()
-        base = _empty_state()
-        base.update(data)
-        return base
+        normalized = _normalize_state_dict(data)
+        return normalized if normalized is not None else _empty_state()
     except Exception as exc:
         logger.warning("Could not parse %s (%s); starting fresh state", path, exc)
         return _empty_state()
@@ -722,33 +737,53 @@ def _parse_state_freshness(state: dict[str, Any]) -> tuple[float, int]:
     return 0.0, sent_count
 
 
-def _fetch_github_state(repo: str = GITHUB_REPO) -> Optional[dict[str, Any]]:
-    """Read scanner_state.json from GitHub via gh CLI without mutating local files."""
+def _fetch_github_state(
+    repo: str = GITHUB_REPO,
+    branch: str = "main",
+) -> Optional[dict[str, Any]]:
+    """Read scanner_state.json from GitHub via HTTPS without local CLI dependencies.
+
+    Uses GitHub Contents API when ``GITHUB_TOKEN`` (or ``GH_TOKEN``) is set
+    (required for private repositories and free of raw CDN lag), and falls back
+    to ``raw.githubusercontent.com`` for public repositories.
+    """
+    token = _get_github_token()
+    base_headers = {"User-Agent": "xauusd-orb-scanner"}
+    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/scanner_state.json"
+
     try:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{repo}/contents/scanner_state.json"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
+        with httpx.Client(timeout=10.0) as client:
+            if token:
+                api_url = f"https://api.github.com/repos/{repo}/contents/scanner_state.json"
+                api_headers = {
+                    **base_headers,
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }
+                resp = client.get(api_url, params={"ref": branch}, headers=api_headers)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    encoded = payload.get("content", "")
+                    if encoded:
+                        decoded = base64.b64decode(encoded).decode("utf-8")
+                        return _normalize_state_dict(json.loads(decoded))
+                logger.warning(
+                    "GitHub Contents API returned HTTP %s for scanner_state.json",
+                    resp.status_code,
+                )
+
+            raw_headers = {**base_headers, "Cache-Control": "no-cache"}
+            resp = client.get(raw_url, headers=raw_headers)
+            if resp.status_code == 200:
+                return _normalize_state_dict(resp.json())
+
             logger.warning(
-                "Could not read GitHub scanner_state.json (%s)",
-                proc.stderr.strip() or f"exit {proc.returncode}",
+                "Could not read GitHub scanner_state.json (HTTP %s%s)",
+                resp.status_code,
+                "; set GITHUB_TOKEN if repository is private" if not token else "",
             )
             return None
-        payload = json.loads(proc.stdout)
-        encoded = payload.get("content", "")
-        if not encoded:
-            return None
-        decoded = base64.b64decode(encoded).decode("utf-8")
-        data = json.loads(decoded)
-        if not isinstance(data, dict):
-            return None
-        base = _empty_state()
-        base.update(data)
-        return base
     except Exception as exc:
         logger.warning("GitHub scanner_state.json sync failed (%s)", exc)
         return None
@@ -922,6 +957,7 @@ def get_current_signal_html(
 def get_market_analysis_html(
     now_utc: Optional[datetime] = None,
     state_path: Path = STATE_PATH,
+    sync_github: bool = True,
 ) -> str:
     """Return a read-only Telegram HTML market & ORB status report.
 
@@ -935,7 +971,7 @@ def get_market_analysis_html(
 
     df_raw, active_ticker = fetch_closed_m5_candles(now_utc=now_dt)
     df = prepare_indicators_and_ranges(df_raw)
-    state, _ = _load_latest_state(state_path)
+    state, _ = _load_latest_state(state_path, sync_github=sync_github)
 
     latest_ts = df.index[-1]
     latest_close = float(df["Close"].iloc[-1])
