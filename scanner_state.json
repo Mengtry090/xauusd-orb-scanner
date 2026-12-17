@@ -41,27 +41,11 @@
       "BUY"
     ]
   },
-  "active_trade": {
-    "session": "NY",
-    "direction": "BUY",
-    "bar_time": "2026-12-17T17:15:00+00:00",
-    "entry_date": "2026-12-17",
-    "entry": 3693.87374,
-    "sl": 3693.87374,
-    "initial_sl": 3687.7946266626955,
-    "tp": 3706.031966674609,
-    "be_moved": true,
-    "orb_high": 3691.64353,
-    "orb_low": 3672.42012,
-    "atr14": 4.863290669843622,
-    "signal_message_id": 97,
-    "signal_chat_id": "702913236",
-    "base_html": "\ud83d\udfe2 <b>XAUUSD 5m ORB BUY</b>\n\n\u2022 <b>Session:</b> <code>NY</code>\n\u2022 <b>Entry:</b> <code>3693.87</code>\n\u2022 <b>SL:</b> <code>3687.79</code>\n\u2022 <b>TP:</b> <code>3706.03</code>\n\u2022 <b>ORB High:</b> <code>3691.64</code>\n\u2022 <b>ORB Low:</b> <code>3672.42</code>\n\u2022 <b>ATR(14):</b> <code>4.86</code>\n\u2022 <b>Time:</b> <code>2026-12-17 17:15 UTC</code>"
-  },
-  "last_state_bar": "2026-12-17T17:30:00+00:00",
+  "active_trade": null,
+  "last_state_bar": "2026-12-17T17:45:00+00:00",
   "sl_streak": {
     "date": "2026-12-17",
-    "count": 1,
+    "count": 0,
     "paused_session": null
   }
 }
