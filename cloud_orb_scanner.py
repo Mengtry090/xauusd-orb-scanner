@@ -54,7 +54,11 @@ SIGNAL_MAX_AGE_MINUTES = 45
 ATR_PERIOD = 14
 SL_ATR_MULT = 1.25
 TP_ATR_MULT = 2.50
+BE_TRIGGER_R = 1.0
 MAX_SPIKE_ATR_MULT = 3.0
+MIN_CLOSE_STRENGTH = 0.65
+MAX_TRADES_PER_SESSION = 2
+MAX_CONSECUTIVE_SL_PER_SESSION = 2
 MIN_ORB_BARS = 4
 HARD_FLAT_MINUTES = 20 * 60 + 55  # 20:55 UTC
 
@@ -360,6 +364,7 @@ def _empty_state() -> dict[str, Any]:
         "session_directions": {},
         "active_trade": None,
         "last_state_bar": None,
+        "sl_streak": {"date": None, "count": 0, "paused_session": None},
     }
 
 
@@ -371,6 +376,15 @@ def _normalize_state_dict(data: Any) -> Optional[dict[str, Any]]:
     base.update(data)
     if base.get("active_trade") is None and isinstance(data.get("position"), dict):
         base["active_trade"] = data["position"]
+    streak = base.get("sl_streak")
+    if not isinstance(streak, dict):
+        base["sl_streak"] = {"date": None, "count": 0, "paused_session": None}
+    else:
+        base["sl_streak"] = {
+            "date": streak.get("date"),
+            "count": int(streak.get("count") or 0),
+            "paused_session": streak.get("paused_session"),
+        }
     return base
 
 
@@ -389,6 +403,16 @@ def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
 
 def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
     """Persist state to disk only if contents changed; return True if written."""
+    streak = state.get("sl_streak")
+    norm_streak = (
+        {
+            "date": streak.get("date"),
+            "count": int(streak.get("count") or 0),
+            "paused_session": streak.get("paused_session"),
+        }
+        if isinstance(streak, dict)
+        else {"date": None, "count": 0, "paused_session": None}
+    )
     normalized = {
         "sent_signals": sorted(set(state.get("sent_signals", [])))[-500:],
         "session_directions": {
@@ -397,6 +421,7 @@ def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
         },
         "active_trade": state.get("active_trade"),
         "last_state_bar": state.get("last_state_bar"),
+        "sl_streak": norm_streak,
     }
     new_json = json.dumps(normalized, indent=2) + "\n"
     if path.exists():
@@ -487,6 +512,7 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
     wins = sum(1 for t in trades if str(t.get("result", "")).upper() == "TP")
     losses = sum(1 for t in trades if str(t.get("result", "")).upper() == "SL")
     flats = sum(1 for t in trades if str(t.get("result", "")).upper() == "FLAT")
+    bes = sum(1 for t in trades if str(t.get("result", "")).upper() == "BE")
 
     pnls = [float(t.get("pnl_oz", 0.0)) for t in trades]
     rs = [float(t.get("r_multiple", 0.0)) for t in trades]
@@ -507,6 +533,7 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "wins": wins,
         "losses": losses,
         "flats": flats,
+        "bes": bes,
         "win_rate": win_rate,
         "gross_profit": gross_profit,
         "gross_loss": gross_loss,
@@ -523,21 +550,28 @@ def _update_active_trade(
     bar_low: float,
     bar_close: float,
     mins: int,
-) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Advance virtual trade state on a closed bar; returns (new_trade, closed_record)."""
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
+    """Advance virtual trade state on a closed bar.
+
+    Returns `(new_trade, closed_record, trade_updated)`. Handles SL/TP/Hard-Flat
+    exits and auto-breakeven shift to `entry` when floating profit reaches `+1.0 R`.
+    """
     if not isinstance(active_trade, dict):
-        return None, None
+        return None, None, False
     entry_ts = _parse_utc_timestamp(active_trade.get("bar_time") or active_trade.get("entry_time"))
     if entry_ts is None or bar_ts <= entry_ts:
-        return active_trade, None
+        return active_trade, None, False
 
     direction = str(active_trade.get("direction", "BUY")).upper()
     session = str(active_trade.get("session", "?"))
     entry = float(active_trade["entry"])
     sl = float(active_trade["sl"])
+    initial_sl = float(active_trade.get("initial_sl", sl))
     tp = float(active_trade["tp"])
+    be_moved = bool(active_trade.get("be_moved", False))
     entry_date = str(active_trade.get("entry_date") or entry_ts.strftime("%Y-%m-%d"))
     bar_date = bar_ts.strftime("%Y-%m-%d")
+    risk = abs(entry - initial_sl)
 
     result: Optional[str] = None
     exit_price: Optional[float] = None
@@ -547,50 +581,73 @@ def _update_active_trade(
         result, exit_price = "FLAT", bar_close
     elif direction == "BUY":
         if bar_low <= sl:
-            result, exit_price = "SL", sl
+            result, exit_price = ("BE" if be_moved else "SL"), sl
         elif bar_high >= tp:
             result, exit_price = "TP", tp
         elif mins >= HARD_FLAT_MINUTES:
             result, exit_price = "FLAT", bar_close
     else:
         if bar_high >= sl:
-            result, exit_price = "SL", sl
+            result, exit_price = ("BE" if be_moved else "SL"), sl
         elif bar_low <= tp:
             result, exit_price = "TP", tp
         elif mins >= HARD_FLAT_MINUTES:
             result, exit_price = "FLAT", bar_close
 
-    if result is None or exit_price is None:
-        return active_trade, None
+    if result is not None and exit_price is not None:
+        sign = 1.0 if direction == "BUY" else -1.0
+        pnl_oz = sign * (exit_price - entry)
+        r_multiple = (pnl_oz / risk) if risk > 0.0 else 0.0
 
-    sign = 1.0 if direction == "BUY" else -1.0
-    pnl_oz = sign * (exit_price - entry)
-    risk = abs(entry - sl)
-    r_multiple = (pnl_oz / risk) if risk > 0.0 else 0.0
+        logger.info(
+            "Virtual trade closed (%s %s %s at %.2f | PnL=%+.2f/oz | %+.2fR)",
+            result,
+            direction,
+            session,
+            exit_price,
+            pnl_oz,
+            r_multiple,
+        )
+        closed_record = {
+            "session": session,
+            "direction": direction,
+            "entry_time": entry_ts.isoformat(),
+            "exit_time": bar_ts.isoformat(),
+            "entry": entry,
+            "sl": sl,
+            "initial_sl": initial_sl,
+            "tp": tp,
+            "exit_price": exit_price,
+            "result": result,
+            "pnl_oz": round(pnl_oz, 2),
+            "r_multiple": round(r_multiple, 2),
+        }
+        return None, closed_record, True
 
-    logger.info(
-        "Virtual trade closed (%s %s %s at %.2f | PnL=%+.2f/oz | %+.2fR)",
-        result,
-        direction,
-        session,
-        exit_price,
-        pnl_oz,
-        r_multiple,
-    )
-    closed_record = {
-        "session": session,
-        "direction": direction,
-        "entry_time": entry_ts.isoformat(),
-        "exit_time": bar_ts.isoformat(),
-        "entry": entry,
-        "sl": sl,
-        "tp": tp,
-        "exit_price": exit_price,
-        "result": result,
-        "pnl_oz": round(pnl_oz, 2),
-        "r_multiple": round(r_multiple, 2),
-    }
-    return None, closed_record
+    # Auto-Breakeven: shift SL to entry once price reaches +1.0 R in favor
+    if not be_moved and risk > 0.0:
+        be_trigger = (
+            entry + BE_TRIGGER_R * risk
+            if direction == "BUY"
+            else entry - BE_TRIGGER_R * risk
+        )
+        be_hit = (bar_high >= be_trigger) if direction == "BUY" else (bar_low <= be_trigger)
+        if be_hit:
+            updated_trade = dict(active_trade)
+            updated_trade["initial_sl"] = initial_sl
+            updated_trade["sl"] = entry
+            updated_trade["be_moved"] = True
+            logger.info(
+                "Auto-Breakeven triggered (+%.1fR) for %s %s; SL moved %.2f -> %.2f",
+                BE_TRIGGER_R,
+                direction,
+                session,
+                sl,
+                entry,
+            )
+            return updated_trade, None, True
+
+    return active_trade, None, False
 
 
 def evaluate_session_bars(
@@ -604,7 +661,8 @@ def evaluate_session_bars(
     Returns `(signals_to_send, closed_trades, state_changed)`.
     In `--once` mode (`full_history=False`), scans only bars strictly after
     `last_state_bar` within the current UTC day (or since an open trade's entry
-    timestamp) so `scanner_state.json` only changes when a trade opens or closes.
+    timestamp) so `scanner_state.json` only changes when a trade opens, moves to BE,
+    or closes.
     """
     if len(df) < 2:
         return [], [], False
@@ -619,6 +677,16 @@ def evaluate_session_bars(
     sess_dirs: dict[str, list[str]] = {
         k: list(v) for k, v in state.get("session_directions", {}).items()
     }
+    raw_streak = state.get("sl_streak")
+    sl_streak: dict[str, Any] = (
+        {
+            "date": raw_streak.get("date"),
+            "count": int(raw_streak.get("count") or 0),
+            "paused_session": raw_streak.get("paused_session"),
+        }
+        if isinstance(raw_streak, dict)
+        else {"date": None, "count": 0, "paused_session": None}
+    )
     active_trade: Optional[dict[str, Any]] = state.get("active_trade")
     last_state_ts = _parse_utc_timestamp(state.get("last_state_bar"))
     today_str = now_ts.strftime("%Y-%m-%d")
@@ -654,13 +722,40 @@ def evaluate_session_bars(
         is_wk = bool(df["is_weekday"].iloc[k])
         day_str = bar_ts.strftime("%Y-%m-%d")
 
-        active_trade, closed_record = _update_active_trade(
+        if sl_streak.get("date") != day_str:
+            sl_streak = {"date": day_str, "count": 0, "paused_session": None}
+
+        active_trade, closed_record, trade_updated = _update_active_trade(
             active_trade, bar_ts, bar_high, bar_low, bar_close, mins
         )
-        if closed_record is not None:
-            closed_trades.append(closed_record)
+        if trade_updated:
             state["last_state_bar"] = bar_ts.isoformat()
             state_changed = True
+        if closed_record is not None:
+            closed_trades.append(closed_record)
+            closed_entry_ts = _parse_utc_timestamp(closed_record.get("entry_time"))
+            closed_day = (
+                closed_entry_ts.strftime("%Y-%m-%d")
+                if closed_entry_ts is not None
+                else day_str
+            )
+            closed_sess_key = f"{closed_day}|{closed_record['session']}"
+            if closed_record["result"] == "SL":
+                if sl_streak.get("date") != closed_day:
+                    sl_streak = {"date": closed_day, "count": 1, "paused_session": None}
+                else:
+                    sl_streak["count"] = int(sl_streak.get("count") or 0) + 1
+                if sl_streak["count"] >= MAX_CONSECUTIVE_SL_PER_SESSION:
+                    sl_streak["paused_session"] = closed_sess_key
+                    logger.warning(
+                        "Circuit breaker triggered (%d consecutive SLs); pausing %s until next session",
+                        sl_streak["count"],
+                        closed_sess_key,
+                    )
+            else:
+                sl_streak["count"] = 0
+                if sl_streak.get("paused_session") == closed_sess_key:
+                    sl_streak["paused_session"] = None
 
         bar_range = bar_high - bar_low
         if (
@@ -685,17 +780,32 @@ def evaluate_session_bars(
                     break
 
                 sess_key = f"{day_str}|{sess_name}"
-                used_dirs = set(sess_dirs.get(sess_key, []))
+                if sl_streak.get("paused_session") == sess_key:
+                    break
+                if sl_streak.get("paused_session"):
+                    # Entered a new session after an earlier session's pause
+                    sl_streak["paused_session"] = None
+                    sl_streak["count"] = 0
+
+                used_list = sess_dirs.get(sess_key, [])
+                if len(used_list) >= MAX_TRADES_PER_SESSION:
+                    break
+                used_dirs = set(used_list)
+
+                long_close_pos = (bar_close - bar_low) / bar_range
+                short_close_pos = (bar_high - bar_close) / bar_range
 
                 raw_long = (
                     (bar_close > orh)
                     and (prev_close <= orh)
                     and (bar_close > bar_open)
+                    and (long_close_pos >= MIN_CLOSE_STRENGTH)
                 )
                 raw_short = (
                     (bar_close < orl)
                     and (prev_close >= orl)
                     and (bar_close < bar_open)
+                    and (short_close_pos >= MIN_CLOSE_STRENGTH)
                 )
 
                 direction: Optional[str] = None
@@ -729,7 +839,9 @@ def evaluate_session_bars(
                             "entry_date": day_str,
                             "entry": bar_close,
                             "sl": sl_px,
+                            "initial_sl": sl_px,
                             "tp": tp_px,
+                            "be_moved": False,
                             "orb_high": orh,
                             "orb_low": orl,
                             "atr14": atr_val,
@@ -752,6 +864,7 @@ def evaluate_session_bars(
     state["sent_signals"] = sorted(sent_set)
     state["session_directions"] = sess_dirs
     state["active_trade"] = active_trade
+    state["sl_streak"] = sl_streak
     return signals, closed_trades, state_changed
 
 
@@ -818,15 +931,17 @@ def format_open_signal_edit_html(
     direction = str(active_trade.get("direction", "BUY")).upper()
     entry = float(active_trade.get("entry", 0.0))
     sl = float(active_trade.get("sl", 0.0))
+    initial_sl = float(active_trade.get("initial_sl", sl))
     sign = 1.0 if direction == "BUY" else -1.0
     pnl_oz = sign * (live_price - entry)
-    risk = abs(entry - sl)
+    risk = abs(entry - initial_sl)
     r_mult = (pnl_oz / risk) if risk > 0.0 else 0.0
 
     pnl_sign = "+" if pnl_oz >= 0.0 else "-"
+    be_note = " | 🛡️ SL moved to BE" if active_trade.get("be_moved") else ""
     status_line = (
         f"• <b>Status:</b> 🟡 <code>OPEN | Live: ${live_price:,.2f} | "
-        f"Floating: {pnl_sign}${abs(pnl_oz):.2f} ({r_mult:+.2f} R)</code>"
+        f"Floating: {pnl_sign}${abs(pnl_oz):.2f} ({r_mult:+.2f} R){be_note}</code>"
     )
     lines.append(status_line)
     return "\n".join(lines)
@@ -848,7 +963,11 @@ def format_closed_signal_edit_html(
     outcome_label = (
         "✅ TP HIT"
         if result == "TP"
-        else ("❌ SL HIT" if result == "SL" else "⏹ HARD FLAT")
+        else (
+            "❌ SL HIT"
+            if result == "SL"
+            else ("🛡️ BE STOP" if result == "BE" else "⏹ HARD FLAT")
+        )
     )
     direction = str(closed_trade.get("direction", "BUY")).upper()
     dir_emoji = "🟢" if direction == "BUY" else "🔴"
@@ -887,6 +1006,8 @@ def format_exit_telegram_html(
         header = "✅ <b>TP HIT — XAUUSD 5m ORB</b>"
     elif result == "SL":
         header = "❌ <b>SL HIT — XAUUSD 5m ORB</b>"
+    elif result == "BE":
+        header = "🛡️ <b>BE STOP — XAUUSD 5m ORB</b>"
     else:
         header = "⏹ <b>HARD FLAT — XAUUSD 5m ORB</b>"
 
@@ -909,6 +1030,8 @@ def format_exit_telegram_html(
 
     stats = _compute_trade_stats(history)
     wr_str = f"{stats['win_rate']:.1f}% ({stats['wins']}W / {stats['losses']}L"
+    if stats["bes"] > 0:
+        wr_str += f" / {stats['bes']}BE"
     if stats["flats"] > 0:
         wr_str += f" / {stats['flats']}F"
     wr_str += ")"
@@ -1296,12 +1419,13 @@ def get_stats_html(
     pnl_sign = "+" if net_pnl >= 0.0 else "-"
     net_pnl_str = f"{pnl_sign}${abs(net_pnl):.2f}/oz ({stats['total_r']:+.2f}R)"
 
+    be_part = f" | {stats['bes']} BE" if stats["bes"] > 0 else ""
     lines = [
         "📊 <b>XAUUSD 5m ORB — Performance Stats</b>",
         "",
         (
             f"• <b>Total Closed Trades:</b> <code>{stats['total']}</code> "
-            f"(<code>{stats['wins']} TP | {stats['losses']} SL | {stats['flats']} FLAT</code>)"
+            f"(<code>{stats['wins']} TP | {stats['losses']} SL{be_part} | {stats['flats']} FLAT</code>)"
         ),
         f"• <b>Win Rate:</b> <code>{stats['win_rate']:.1f}%</code> | <b>Profit Factor:</b> <code>{pf_str}</code>",
         f"• <b>Net PnL:</b> <code>{html.escape(net_pnl_str)}</code>",
@@ -1312,7 +1436,11 @@ def get_stats_html(
 
     for trade in reversed(trades[-5:]):
         res = str(trade.get("result", "FLAT")).upper()
-        res_emoji = "✅" if res == "TP" else ("❌" if res == "SL" else "⏹")
+        res_emoji = (
+            "✅"
+            if res == "TP"
+            else ("❌" if res == "SL" else ("🛡️" if res == "BE" else "⏹"))
+        )
         ts = _parse_utc_timestamp(trade.get("exit_time") or trade.get("entry_time"))
         date_str = ts.strftime("%Y-%m-%d") if ts is not None else str(trade.get("exit_time") or "?")[:10]
         sess = str(trade.get("session", "?"))
@@ -1431,17 +1559,19 @@ def get_current_signal_html(
             )
 
         pnl_oz = (live_price - entry) if is_buy else (entry - live_price)
-        risk = abs(entry - sl)
+        initial_sl = float(active_trade.get("initial_sl", sl))
+        risk = abs(entry - initial_sl)
         r_mult = (pnl_oz / risk) if risk > 0.0 else 0.0
         pnl_sign = "+" if pnl_oz >= 0.0 else "-"
         pnl_str = f"{pnl_sign}${abs(pnl_oz):.2f}/oz ({r_mult:+.2f}R)"
 
         sl_dist = (live_price - sl) if is_buy else (sl - live_price)
         tp_dist = (tp - live_price) if is_buy else (live_price - tp)
+        sl_be_tag = " 🛡️ BE" if active_trade.get("be_moved") else ""
         sl_dist_str = (
-            f"${sl_dist:.2f} away"
+            f"${sl_dist:.2f} away{sl_be_tag}"
             if sl_dist > 0.0
-            else f"BREACHED by ${abs(sl_dist):.2f}"
+            else f"BREACHED by ${abs(sl_dist):.2f}{sl_be_tag}"
         )
         tp_dist_str = (
             f"${tp_dist:.2f} remaining"
@@ -1638,16 +1768,22 @@ def get_market_analysis_html(
             ]
         )
 
+        is_sl_paused = (
+            isinstance(state.get("sl_streak"), dict)
+            and state["sl_streak"].get("paused_session") == sess_key
+        )
         if isinstance(active_trade, dict):
-            status_msg = "Managing open virtual trade until SL/TP or 20:55 UTC hard flat."
+            status_msg = "Managing open virtual trade (BE at +1.0R) until SL/TP or 20:55 UTC hard flat."
+        elif is_sl_paused:
+            status_msg = f"Circuit breaker active ({MAX_CONSECUTIVE_SL_PER_SESSION} consecutive SLs); paused until next session."
         elif buy_slot == "Used" and sell_slot == "Used":
-            status_msg = f"Max 2 trades used for {html.escape(sess_name)} today; waiting for next session."
+            status_msg = f"Max {MAX_TRADES_PER_SESSION} trades used for {html.escape(sess_name)} today; waiting for next session."
         elif orb_cnt < MIN_ORB_BARS:
             status_msg = f"Waiting for at least {MIN_ORB_BARS} confirmed {html.escape(sess_name)} ORB bars on feed."
         else:
             status_msg = (
-                f"Scanning closed 5m bars for a breakout close outside ORB "
-                f"(max spike &lt;= 3.0x ATR)."
+                f"Scanning closed 5m bars for strong-body breakout outside ORB "
+                f"(close strength &gt;= 65%, max spike &lt;= 3.0x ATR)."
             )
         lines.append(f"• <b>Status:</b> {status_msg}")
         return "\n".join(lines)

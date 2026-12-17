@@ -5,21 +5,24 @@ indicator("XAUUSD 5m Multi-Session ORB Scalper", overlay=true, max_lines_count=5
 // 1. User Inputs
 // =============================================================================
 string GRP_ORB  = "1. Multi-Session ORB Windows (UTC)"
-bool   use_asian       = input.bool(false, "Enable Asian Session ORB (00:00–00:30 -> 00:30–06:30 UTC) [Low Winrate Warning]", group=GRP_ORB)
+bool   use_asian       = input.bool(true,  "Enable Asian Session ORB (00:00–00:30 -> 00:30–06:30 UTC)", group=GRP_ORB)
 bool   use_london      = input.bool(true,  "Enable London Session ORB (07:00–07:30 -> 07:30–13:00 UTC)", group=GRP_ORB)
-bool   use_ny          = input.bool(true,  "Enable New York Session ORB (13:30–14:00 -> 14:00–20:30 UTC) [Highest Edge]", group=GRP_ORB)
-int    max_sess_trades = input.int(2, "Max Trades Per Session", minval=1, maxval=5, group=GRP_ORB)
+bool   use_ny          = input.bool(true,  "Enable New York Session ORB (13:30–14:00 -> 14:00–20:30 UTC)", group=GRP_ORB)
+int    max_sess_trades = input.int(2, "Max Trades Per Session (Max 1 BUY + 1 SELL)", minval=1, maxval=5, group=GRP_ORB)
+int    max_consec_sl   = input.int(2, "Circuit Breaker: Max Consecutive SLs Before Session Pause", minval=1, maxval=5, group=GRP_ORB)
 int    min_orb_bars    = input.int(4, "Min 5m Bars to Validate ORB", minval=1, maxval=6, group=GRP_ORB)
 
 string GRP_FILT = "2. Entry Filters"
-bool   use_vwap  = input.bool(false, "Require Daily UTC VWAP Alignment", group=GRP_FILT)
-float  max_spike = input.float(3.0, "Max News-Spike Candle (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
+bool   use_wick_filt = input.bool(true,  "Require Strong Body Close (Anti-Fakeout Wick Filter)", group=GRP_FILT)
+float  min_close_pos = input.float(0.65, "Min Body Close Strength (Top/Bottom 35%)", minval=0.50, maxval=0.95, step=0.05, group=GRP_FILT)
+bool   use_vwap      = input.bool(false, "Require Daily UTC VWAP Alignment", group=GRP_FILT)
+float  max_spike     = input.float(3.0,  "Max News-Spike Candle (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
 
 string GRP_RISK = "3. ATR Risk & Exit Management"
 int    atr_len      = input.int(14,   "ATR Length (Wilder's RMA)", minval=1, group=GRP_RISK)
 float  sl_mult      = input.float(1.25, "Stop Loss Multiplier (x ATR)", minval=0.1, step=0.05, group=GRP_RISK)
 float  tp_mult      = input.float(2.50, "Take Profit Multiplier (x ATR)", minval=0.1, step=0.05, group=GRP_RISK)
-bool   use_be       = input.bool(false, "Shift SL to Breakeven at 1:1 R:R", group=GRP_RISK)
+bool   use_be       = input.bool(true,  "Auto-Breakeven: Shift SL to Entry at +1.0 R", group=GRP_RISK)
 float  be_trig_mult = input.float(1.25, "Breakeven Trigger (x ATR)", minval=0.1, step=0.05, group=GRP_RISK)
 float  be_buffer    = input.float(0.00, "Breakeven Buffer ($)", minval=0.0, step=0.05, group=GRP_RISK)
 bool   use_flat     = input.bool(true,  "Force-Close Open Trades Before Daily Rollover", group=GRP_RISK)
@@ -94,10 +97,15 @@ var array<int>   gc_box_counts  = array.new<int>()
 var array<int>   gc_lbl_counts  = array.new<int>()
 
 // Trade State
-var int   trade_dir     = 0      // 0 = flat, +1 = long, -1 = short
-var int   trade_sess_id = 0      // 1 = ASIAN, 2 = LONDON, 3 = NY
-var int   sess_trades   = 0
-var int   entry_bar     = -1
+var int   trade_dir       = 0      // 0 = flat, +1 = long, -1 = short
+var int   trade_sess_id   = 0      // 1 = ASIAN, 2 = LONDON, 3 = NY
+var int   sess_trades     = 0
+var bool  sess_used_long  = false
+var bool  sess_used_short = false
+var int   consec_sl_cnt   = 0
+var int   paused_sess_day = 0
+var int   paused_sess_id  = 0
+var int   entry_bar       = -1
 var int   entry_utc_day = 0
 var float entry_price   = na
 var float sl_dist       = na
@@ -261,6 +269,11 @@ if barstate.isconfirmed
         orb_ln_high     := na
         orb_ln_low      := na
         sess_trades     := 0
+        sess_used_long  := false
+        sess_used_short := false
+        consec_sl_cnt   := 0
+        paused_sess_day := 0
+        paused_sess_id  := 0
 
     // Detect start of a new enabled session (Asian 00:00, London 07:00, NY 13:30 UTC)
     bool is_new_session = bar_sess_id != 0 and (bar_sess_id != active_sess_id or utc_day_id != active_sess_day)
@@ -274,6 +287,12 @@ if barstate.isconfirmed
         orb_ln_high     := na
         orb_ln_low      := na
         sess_trades     := 0
+        sess_used_long  := false
+        sess_used_short := false
+        if paused_sess_day == utc_day_id and paused_sess_id != active_sess_id
+            paused_sess_day := 0
+            paused_sess_id  := 0
+            consec_sl_cnt   := 0
 
     // Clear previous bar's closed-trade alert buffer when flat
     if trade_dir == 0
@@ -337,6 +356,7 @@ if barstate.isconfirmed
             win_trades     := nw
             gross_profit_r := ngp
             gross_loss_r   := ngl
+            consec_sl_cnt  := 0
             trade_dir      := 0
             closed_on_bar  := true
 
@@ -350,6 +370,13 @@ if barstate.isconfirmed
             win_trades     := nw
             gross_profit_r := ngp
             gross_loss_r   := ngl
+            if be_shifted
+                consec_sl_cnt := 0
+            else
+                consec_sl_cnt += 1
+                if consec_sl_cnt >= max_consec_sl
+                    paused_sess_day := utc_day_id
+                    paused_sess_id  := active_sess_id
             trade_dir      := 0
             closed_on_bar  := true
 
@@ -361,6 +388,7 @@ if barstate.isconfirmed
             win_trades     := nw
             gross_profit_r := ngp
             gross_loss_r   := ngl
+            consec_sl_cnt  := 0
             trade_dir      := 0
             closed_on_bar  := true
 
@@ -397,18 +425,23 @@ if barstate.isconfirmed
     // -------------------------------------------------------------------------
     // 3C. Evaluate Active Session ORB Breakout Entries
     // -------------------------------------------------------------------------
-    float bar_range  = high - low
-    bool  orb_valid  = (active_sess_id != 0) and (bar_sess_id == active_sess_id) and (utc_day_id == active_sess_day) and (orb_bars >= min_orb_bars) and not na(orb_high) and not na(orb_low) and (orb_high > orb_low)
-    bool  atr_ok     = not na(atr14) and atr14 > 0.0 and bar_range > 0.0 and (bar_range <= max_spike * atr14)
-    bool  vwap_ready = not use_vwap or not na(session_vwap)
-    bool  can_enter  = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and (sess_trades < max_sess_trades) and orb_valid and atr_ok and vwap_ready and not na(close[1])
+    float bar_range     = high - low
+    bool  orb_valid     = (active_sess_id != 0) and (bar_sess_id == active_sess_id) and (utc_day_id == active_sess_day) and (orb_bars >= min_orb_bars) and not na(orb_high) and not na(orb_low) and (orb_high > orb_low)
+    bool  atr_ok        = not na(atr14) and atr14 > 0.0 and bar_range > 0.0 and (bar_range <= max_spike * atr14)
+    bool  vwap_ready    = not use_vwap or not na(session_vwap)
+    bool  not_sl_paused = not (paused_sess_day == utc_day_id and paused_sess_id == active_sess_id)
+    bool  can_enter     = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and not_sl_paused and (sess_trades < max_sess_trades) and orb_valid and atr_ok and vwap_ready and not na(close[1])
 
     if can_enter
-        bool vwap_long_ok  = not use_vwap or (close > session_vwap)
-        bool vwap_short_ok = not use_vwap or (close < session_vwap)
+        bool  vwap_long_ok    = not use_vwap or (close > session_vwap)
+        bool  vwap_short_ok   = not use_vwap or (close < session_vwap)
+        float long_close_pos  = (close - low) / bar_range
+        float short_close_pos = (high - close) / bar_range
+        bool  long_wick_ok    = not use_wick_filt or (long_close_pos >= min_close_pos)
+        bool  short_wick_ok   = not use_wick_filt or (short_close_pos >= min_close_pos)
 
-        bool raw_long  = (close > orb_high) and (close[1] <= orb_high) and (close > open) and vwap_long_ok
-        bool raw_short = (close < orb_low)  and (close[1] >= orb_low)  and (close < open) and vwap_short_ok
+        bool raw_long  = (close > orb_high) and (close[1] <= orb_high) and (close > open) and not sess_used_long  and long_wick_ok  and vwap_long_ok
+        bool raw_short = (close < orb_low)  and (close[1] >= orb_low)  and (close < open) and not sess_used_short and short_wick_ok and vwap_short_ok
 
         long_signal  := raw_long
         short_signal := raw_short and not raw_long
@@ -423,6 +456,10 @@ if barstate.isconfirmed
             trade_dir     := new_dir
             trade_sess_id := active_sess_id
             sess_trades   += 1
+            if new_dir == 1
+                sess_used_long := true
+            else
+                sess_used_short := true
             entry_bar     := bar_index
             entry_utc_day := utc_day_id
             entry_price   := close
