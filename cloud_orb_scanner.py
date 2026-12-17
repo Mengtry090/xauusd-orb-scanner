@@ -729,6 +729,9 @@ def evaluate_session_bars(
                             "entry": bar_close,
                             "sl": sl_px,
                             "tp": tp_px,
+                            "orb_high": orh,
+                            "orb_low": orl,
+                            "atr14": atr_val,
                         }
                         state["last_state_bar"] = bar_ts.isoformat()
                         state_changed = True
@@ -749,6 +752,128 @@ def evaluate_session_bars(
     state["session_directions"] = sess_dirs
     state["active_trade"] = active_trade
     return signals, closed_trades, state_changed
+
+
+def _build_entry_base_html(trade: dict[str, Any]) -> str:
+    """Return original entry HTML from active_trade, or reconstruct it from fields."""
+    saved = trade.get("base_html")
+    if isinstance(saved, str) and saved.strip():
+        return saved.strip()
+
+    direction = str(trade.get("direction", "BUY")).upper()
+    emoji = "🟢" if direction == "BUY" else "🔴"
+    session = str(trade.get("session", "?"))
+    entry = float(trade.get("entry", 0.0))
+    sl = float(trade.get("sl", 0.0))
+    tp = float(trade.get("tp", 0.0))
+    entry_ts = _parse_utc_timestamp(trade.get("bar_time") or trade.get("entry_time"))
+    ts_str = (
+        entry_ts.strftime("%Y-%m-%d %H:%M UTC")
+        if entry_ts is not None
+        else str(trade.get("bar_time") or trade.get("entry_time") or "N/A")
+    )
+
+    lines = [
+        f"{emoji} <b>XAUUSD 5m ORB {html.escape(direction)}</b>",
+        "",
+        f"• <b>Session:</b> <code>{html.escape(session)}</code>",
+        f"• <b>Entry:</b> <code>{entry:.2f}</code>",
+        f"• <b>SL:</b> <code>{sl:.2f}</code>",
+        f"• <b>TP:</b> <code>{tp:.2f}</code>",
+    ]
+    if trade.get("orb_high") is not None:
+        lines.append(f"• <b>ORB High:</b> <code>{float(trade['orb_high']):.2f}</code>")
+    if trade.get("orb_low") is not None:
+        lines.append(f"• <b>ORB Low:</b> <code>{float(trade['orb_low']):.2f}</code>")
+    if trade.get("atr14") is not None:
+        lines.append(f"• <b>ATR(14):</b> <code>{float(trade['atr14']):.2f}</code>")
+    lines.append(f"• <b>Time:</b> <code>{html.escape(ts_str)}</code>")
+    return "\n".join(lines)
+
+
+def _format_duration_and_exit_time(
+    entry_raw: Any,
+    exit_raw: Any,
+) -> tuple[str, str]:
+    """Format hold duration and exit UTC timestamp string."""
+    entry_ts = _parse_utc_timestamp(entry_raw)
+    exit_ts = _parse_utc_timestamp(exit_raw)
+    if entry_ts is not None and exit_ts is not None and exit_ts >= entry_ts:
+        return _format_countdown(exit_ts - entry_ts), exit_ts.strftime("%Y-%m-%d %H:%M UTC")
+    return "N/A", str(exit_raw or "N/A")
+
+
+def format_open_signal_edit_html(
+    active_trade: dict[str, Any],
+    live_price: float,
+) -> str:
+    """Build updated HTML for an OPEN position's original Telegram signal message."""
+    base_html = _build_entry_base_html(active_trade)
+    lines = [
+        ln for ln in base_html.splitlines()
+        if not ln.startswith("• <b>Status:</b>")
+    ]
+
+    direction = str(active_trade.get("direction", "BUY")).upper()
+    entry = float(active_trade.get("entry", 0.0))
+    sl = float(active_trade.get("sl", 0.0))
+    sign = 1.0 if direction == "BUY" else -1.0
+    pnl_oz = sign * (live_price - entry)
+    risk = abs(entry - sl)
+    r_mult = (pnl_oz / risk) if risk > 0.0 else 0.0
+
+    pnl_sign = "+" if pnl_oz >= 0.0 else "-"
+    status_line = (
+        f"• <b>Status:</b> 🟡 <code>OPEN | Live: ${live_price:,.2f} | "
+        f"Floating: {pnl_sign}${abs(pnl_oz):.2f} ({r_mult:+.2f} R)</code>"
+    )
+    lines.append(status_line)
+    return "\n".join(lines)
+
+
+def format_closed_signal_edit_html(
+    closed_trade: dict[str, Any],
+    active_trade: Optional[dict[str, Any]] = None,
+) -> str:
+    """Build final outcome HTML to edit the original entry Telegram message in place."""
+    source_trade = dict(active_trade) if isinstance(active_trade, dict) else dict(closed_trade)
+    base_html = _build_entry_base_html(source_trade)
+    body_lines = [
+        ln for ln in base_html.splitlines()[1:]
+        if not ln.startswith("• <b>Status:</b>")
+    ]
+
+    result = str(closed_trade.get("result", "FLAT")).upper()
+    outcome_label = (
+        "✅ TP HIT"
+        if result == "TP"
+        else ("❌ SL HIT" if result == "SL" else "⏹ HARD FLAT")
+    )
+    direction = str(closed_trade.get("direction", "BUY")).upper()
+    dir_emoji = "🟢" if direction == "BUY" else "🔴"
+    header = f"{dir_emoji} <b>XAUUSD 5m ORB {html.escape(direction)} — {outcome_label}</b>"
+
+    exit_px = float(closed_trade.get("exit_price", 0.0))
+    pnl_oz = float(closed_trade.get("pnl_oz", 0.0))
+    r_mult = float(closed_trade.get("r_multiple", 0.0))
+    duration_str, exit_time_str = _format_duration_and_exit_time(
+        closed_trade.get("entry_time"),
+        closed_trade.get("exit_time"),
+    )
+    pnl_sign = "+" if pnl_oz >= 0.0 else "-"
+    pnl_str = f"{pnl_sign}${abs(pnl_oz):.2f}/oz"
+    r_str = f"{r_mult:+.2f}R"
+
+    return "\n".join(
+        [
+            header,
+            *body_lines,
+            f"• <b>Status:</b> {outcome_label}",
+            f"• <b>Exit Price:</b> <code>${exit_px:.2f}</code>",
+            f"• <b>Hold Duration:</b> <code>{html.escape(duration_str)}</code> (<code>{html.escape(exit_time_str)}</code>)",
+            f"• <b>Final PnL:</b> <code>{html.escape(pnl_str)} ({html.escape(r_str)})</code>",
+        ]
+    )
 
 
 def format_exit_telegram_html(
@@ -772,14 +897,10 @@ def format_exit_telegram_html(
     pnl_oz = float(trade.get("pnl_oz", 0.0))
     r_mult = float(trade.get("r_multiple", 0.0))
 
-    entry_ts = _parse_utc_timestamp(trade.get("entry_time"))
-    exit_ts = _parse_utc_timestamp(trade.get("exit_time"))
-    if entry_ts is not None and exit_ts is not None and exit_ts >= entry_ts:
-        duration_str = _format_countdown(exit_ts - entry_ts)
-        exit_time_str = exit_ts.strftime("%Y-%m-%d %H:%M UTC")
-    else:
-        duration_str = "N/A"
-        exit_time_str = str(trade.get("exit_time") or "N/A")
+    duration_str, exit_time_str = _format_duration_and_exit_time(
+        trade.get("entry_time"),
+        trade.get("exit_time"),
+    )
 
     pnl_sign = "+" if pnl_oz >= 0.0 else "-"
     pnl_str = f"{pnl_sign}${abs(pnl_oz):.2f}/oz"
@@ -807,30 +928,103 @@ def format_exit_telegram_html(
     )
 
 
-def send_telegram_alert(html_text: str, bot_token: str, chat_id: str) -> dict[str, Any]:
-    """Send HTML alert directly via Telegram Bot API."""
-    if not bot_token or not chat_id:
+def _resolve_telegram_credentials(
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+) -> tuple[str, str]:
+    """Resolve Telegram bot token and chat ID from explicit args or env/.env."""
+    env_token, env_chat_id = _get_telegram_config()
+    resolved_token = (bot_token if bot_token is not None else env_token).strip()
+    resolved_chat_id = (chat_id if chat_id is not None else env_chat_id).strip()
+    if not resolved_token or not resolved_chat_id:
         raise RuntimeError(
             "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in environment/.env"
         )
-    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": html_text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+    return resolved_token, resolved_chat_id
+
+
+def _post_telegram_method(
+    method: str,
+    payload: dict[str, Any],
+    bot_token: str,
+) -> tuple[int, dict[str, Any]]:
+    """POST to a Telegram Bot API method and return (status_code, json_dict)."""
+    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/{method}"
     with httpx.Client(timeout=10.0) as client:
         resp = client.post(url, json=payload)
         try:
             data = resp.json()
         except ValueError:
             data = {"ok": False, "description": resp.text}
-        if resp.status_code >= 400 or not data.get("ok", False):
-            raise RuntimeError(
-                f"Telegram API error ({resp.status_code}): {data.get('description', resp.text)}"
-            )
-        return data
+        return resp.status_code, data
+
+
+def send_telegram_html(
+    html_text: str,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    reply_to_message_id: Optional[int] = None,
+) -> Optional[int]:
+    """Send HTML alert via Telegram Bot API and return `result.message_id`."""
+    resolved_token, resolved_chat_id = _resolve_telegram_credentials(bot_token, chat_id)
+    payload: dict[str, Any] = {
+        "chat_id": resolved_chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_to_message_id is not None:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+
+    status_code, data = _post_telegram_method("sendMessage", payload, resolved_token)
+    if status_code >= 400 or not data.get("ok", False):
+        raise RuntimeError(
+            f"Telegram API error ({status_code}): {data.get('description', data)}"
+        )
+    msg_id = data.get("result", {}).get("message_id")
+    return int(msg_id) if msg_id is not None else None
+
+
+def edit_telegram_html(
+    message_id: int,
+    html_text: str,
+    chat_id: Optional[str] = None,
+    bot_token: Optional[str] = None,
+) -> bool:
+    """Edit an existing Telegram HTML message in place via `editMessageText`.
+
+    Ignores harmless `message is not modified` 400 responses and returns True if
+    the message reflects the updated text (False on non-fatal edit errors).
+    """
+    resolved_token, resolved_chat_id = _resolve_telegram_credentials(bot_token, chat_id)
+    payload: dict[str, Any] = {
+        "chat_id": resolved_chat_id,
+        "message_id": int(message_id),
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        status_code, data = _post_telegram_method("editMessageText", payload, resolved_token)
+    except Exception as exc:
+        logger.warning("Telegram editMessageText failed for msg_id=%s: %s", message_id, exc)
+        return False
+
+    if data.get("ok", False):
+        return True
+
+    desc = str(data.get("description", ""))
+    if status_code == 400 and "message is not modified" in desc.lower():
+        return True
+
+    logger.warning(
+        "Telegram editMessageText rejected (%s) for msg_id=%s: %s",
+        status_code,
+        message_id,
+        desc or data,
+    )
+    return False
 
 
 def _describe_current_session_status(now_utc: datetime) -> str:
@@ -1585,6 +1779,18 @@ def run_once(
     df = prepare_indicators_and_ranges(df_raw)
     state = load_state(state_path)
     history = load_trade_history(history_path)
+
+    prev_active: Optional[dict[str, Any]] = (
+        dict(state["active_trade"])
+        if isinstance(state.get("active_trade"), dict)
+        else None
+    )
+    prev_entry_ts = (
+        _parse_utc_timestamp(prev_active.get("bar_time") or prev_active.get("entry_time"))
+        if prev_active is not None
+        else None
+    )
+
     signals, closed_trades, state_changed = evaluate_session_bars(
         df, state, now_utc=now_utc, full_history=False
     )
@@ -1594,22 +1800,99 @@ def run_once(
         progressive_history = list(history)
         for closed_trade in newly_closed:
             progressive_history.append(closed_trade)
+
+            matched_prev: Optional[dict[str, Any]] = None
+            reply_msg_id: Optional[int] = None
+            reply_chat_id: str = chat_id
+            if (
+                prev_active is not None
+                and prev_entry_ts is not None
+                and closed_trade.get("entry_time") == prev_entry_ts.isoformat()
+                and closed_trade.get("session") == prev_active.get("session")
+                and closed_trade.get("direction") == str(prev_active.get("direction", "")).upper()
+            ):
+                matched_prev = prev_active
+                raw_msg_id = prev_active.get("signal_message_id")
+                if raw_msg_id is not None:
+                    reply_msg_id = int(raw_msg_id)
+                if prev_active.get("signal_chat_id"):
+                    reply_chat_id = str(prev_active["signal_chat_id"])
+
+            if reply_msg_id is not None:
+                closed_edit_html = format_closed_signal_edit_html(closed_trade, matched_prev)
+                edited = edit_telegram_html(
+                    reply_msg_id,
+                    closed_edit_html,
+                    chat_id=reply_chat_id,
+                    bot_token=bot_token,
+                )
+                logger.info(
+                    "Edited original signal msg_id=%s with outcome %s (ok=%s)",
+                    reply_msg_id,
+                    closed_trade["result"],
+                    edited,
+                )
+
             exit_html = format_exit_telegram_html(closed_trade, progressive_history)
-            resp = send_telegram_alert(exit_html, bot_token, chat_id)
-            msg_id = resp.get("result", {}).get("message_id")
+            exit_msg_id = send_telegram_html(
+                exit_html,
+                bot_token=bot_token,
+                chat_id=reply_chat_id,
+                reply_to_message_id=reply_msg_id,
+            )
             logger.info(
-                "Sent exit Telegram alert [%s %s %s] ticker=%s msg_id=%s",
+                "Sent exit Telegram alert [%s %s %s] ticker=%s msg_id=%s reply_to=%s",
                 closed_trade["result"],
                 closed_trade["session"],
                 closed_trade["direction"],
                 active_ticker,
-                msg_id,
+                exit_msg_id,
+                reply_msg_id,
             )
 
+    opened_new_active = False
     for sig in signals:
-        resp = send_telegram_alert(sig.format_telegram_html(), bot_token, chat_id)
-        msg_id = resp.get("result", {}).get("message_id")
+        entry_html = sig.format_telegram_html()
+        msg_id = send_telegram_html(entry_html, bot_token=bot_token, chat_id=chat_id)
         logger.info("Sent Telegram alert [%s] ticker=%s msg_id=%s", sig.key, active_ticker, msg_id)
+
+        cur_active = state.get("active_trade")
+        if (
+            isinstance(cur_active, dict)
+            and cur_active.get("bar_time") == sig.bar_time.isoformat()
+            and cur_active.get("direction") == sig.direction
+            and cur_active.get("session") == sig.session
+        ):
+            cur_active["signal_message_id"] = msg_id
+            cur_active["signal_chat_id"] = chat_id
+            cur_active["base_html"] = entry_html
+            state_changed = True
+            opened_new_active = True
+
+    cur_active = state.get("active_trade")
+    if isinstance(cur_active, dict) and not opened_new_active:
+        raw_msg_id = cur_active.get("signal_message_id")
+        if raw_msg_id is not None:
+            try:
+                live_price, _ = fetch_live_spot_price(now_utc=now_utc)
+            except Exception as exc:
+                logger.warning("Live spot price fetch failed (%s); using latest bar close", exc)
+                live_price = float(df["Close"].iloc[-1])
+
+            open_edit_html = format_open_signal_edit_html(cur_active, live_price)
+            edit_chat_id = str(cur_active.get("signal_chat_id") or chat_id)
+            edited = edit_telegram_html(
+                int(raw_msg_id),
+                open_edit_html,
+                chat_id=edit_chat_id,
+                bot_token=bot_token,
+            )
+            logger.info(
+                "Updated open signal msg_id=%s live=%.2f (ok=%s)",
+                raw_msg_id,
+                live_price,
+                edited,
+            )
 
     if newly_closed:
         hist_written = save_trade_history(running_history, history_path)
