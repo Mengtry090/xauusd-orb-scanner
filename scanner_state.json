@@ -33,27 +33,11 @@
       "SELL"
     ]
   },
-  "active_trade": {
-    "session": "London",
-    "direction": "SELL",
-    "bar_time": "2026-12-17T08:00:00+00:00",
-    "entry_date": "2026-12-17",
-    "entry": 3672.042,
-    "sl": 3676.643580501453,
-    "initial_sl": 3676.643580501453,
-    "tp": 3662.8388389970937,
-    "be_moved": false,
-    "orb_high": 3687.31563,
-    "orb_low": 3678.63449,
-    "atr14": 3.681264401162427,
-    "signal_message_id": 83,
-    "signal_chat_id": "702913236",
-    "base_html": "\ud83d\udd34 <b>XAUUSD 5m ORB SELL</b>\n\n\u2022 <b>Session:</b> <code>London</code>\n\u2022 <b>Entry:</b> <code>3672.04</code>\n\u2022 <b>SL:</b> <code>3676.64</code>\n\u2022 <b>TP:</b> <code>3662.84</code>\n\u2022 <b>ORB High:</b> <code>3687.32</code>\n\u2022 <b>ORB Low:</b> <code>3678.63</code>\n\u2022 <b>ATR(14):</b> <code>3.68</code>\n\u2022 <b>Time:</b> <code>2026-12-17 08:00 UTC</code>"
-  },
-  "last_state_bar": "2026-12-17T08:00:00+00:00",
+  "active_trade": null,
+  "last_state_bar": "2026-12-17T08:40:00+00:00",
   "sl_streak": {
     "date": "2026-12-17",
-    "count": 0,
+    "count": 1,
     "paused_session": null
   }
 }
