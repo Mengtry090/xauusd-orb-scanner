@@ -42,7 +42,7 @@ TWELVEDATA_API_URL = "https://api.twelvedata.com/time_series"
 TWELVEDATA_PRICE_URL = "https://api.twelvedata.com/price"
 TWELVEDATA_SYMBOL = "XAU/USD"
 TWELVEDATA_INTERVAL = "5min"
-TWELVEDATA_OUTPUTSIZE = 120
+TWELVEDATA_OUTPUTSIZE = 500
 GITHUB_REPO = "Mengtry090/xauusd-orb-scanner"
 TICKER_CANDIDATES = ("GC=F", "MGC=F")
 YF_PERIOD = "5d"
@@ -52,6 +52,10 @@ SIGNAL_MAX_AGE_MINUTES = 45
 
 # Strategy parameters matching backtest_multisession_orb.py & xauusd_5m_scalper.pine
 ATR_PERIOD = 14
+USE_EMA_FILTER = True
+EMA_PERIOD = 200
+MIN_ORB_ATR_MULT = 0.5
+MAX_ORB_ATR_MULT = 3.0
 SL_ATR_MULT = 1.25
 TP_ATR_MULT = 2.50
 BE_TRIGGER_R = 1.0
@@ -304,7 +308,7 @@ def fetch_closed_m5_candles(
 
 
 def prepare_indicators_and_ranges(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute 14-period Wilder ATR and Asian/London/NY Opening Ranges."""
+    """Compute 14-period Wilder ATR, 200-period EMA, and Asian/London/NY Opening Ranges."""
     out = df.copy()
     prev_close = out["Close"].shift(1)
     tr = pd.concat(
@@ -317,6 +321,9 @@ def prepare_indicators_and_ranges(df: pd.DataFrame) -> pd.DataFrame:
     ).max(axis=1)
     out["atr14"] = tr.ewm(
         alpha=1.0 / ATR_PERIOD, adjust=False, min_periods=ATR_PERIOD
+    ).mean()
+    out["ema200"] = out["Close"].ewm(
+        span=EMA_PERIOD, adjust=False, min_periods=EMA_PERIOD
     ).mean()
 
     mins = out.index.hour * 60 + out.index.minute
@@ -650,6 +657,43 @@ def _update_active_trade(
     return active_trade, None, False
 
 
+def _evaluate_orb_range_quality(
+    orb_range: float,
+    atr_val: float,
+) -> tuple[bool, Optional[str]]:
+    """Check whether ORB range lies within [MIN_ORB_ATR_MULT, MAX_ORB_ATR_MULT] * ATR.
+
+    Returns `(is_valid, skip_reason)` where `skip_reason` is None when valid,
+    or `'too_tight'` / `'too_wide'` / `'invalid_atr'`.
+    """
+    if not (
+        math.isfinite(atr_val)
+        and atr_val > 0.0
+        and math.isfinite(orb_range)
+        and orb_range > 0.0
+    ):
+        return False, "invalid_atr"
+    if orb_range < MIN_ORB_ATR_MULT * atr_val:
+        return False, "too_tight"
+    if orb_range > MAX_ORB_ATR_MULT * atr_val:
+        return False, "too_wide"
+    return True, None
+
+
+def _format_ema_status(latest_close: float, latest_ema: float) -> tuple[str, str]:
+    """Return `(ema_value_str, ema_bias_str)` for Telegram HTML /status."""
+    if not math.isfinite(latest_ema):
+        return f"N/A (warming up &lt;{EMA_PERIOD} bars)", "Warming up (entries blocked)"
+    ema_str = f"${latest_ema:.2f}"
+    if latest_close > latest_ema:
+        suffix = "BUY only" if USE_EMA_FILTER else "filter off"
+        return ema_str, f"Bullish above ({suffix})"
+    if latest_close < latest_ema:
+        suffix = "SELL only" if USE_EMA_FILTER else "filter off"
+        return ema_str, f"Bearish below ({suffix})"
+    return ema_str, "Neutral at EMA200"
+
+
 def evaluate_session_bars(
     df: pd.DataFrame,
     state: dict[str, Any],
@@ -758,6 +802,10 @@ def evaluate_session_bars(
                     sl_streak["paused_session"] = None
 
         bar_range = bar_high - bar_low
+        ema_val = (
+            float(df["ema200"].iloc[k]) if "ema200" in df.columns else float("nan")
+        )
+        ema_ready = (not USE_EMA_FILTER) or math.isfinite(ema_val)
         if (
             k >= 1
             and (full_history or day_str == today_str)
@@ -766,6 +814,7 @@ def evaluate_session_bars(
             and mins < HARD_FLAT_MINUTES
             and math.isfinite(atr_val)
             and atr_val > 0.0
+            and ema_ready
             and bar_range > 0.0
             and bar_range <= MAX_SPIKE_ATR_MULT * atr_val
         ):
@@ -787,6 +836,11 @@ def evaluate_session_bars(
                     sl_streak["paused_session"] = None
                     sl_streak["count"] = 0
 
+                orb_range = orh - orl
+                orb_rng_ok, _ = _evaluate_orb_range_quality(orb_range, atr_val)
+                if not orb_rng_ok:
+                    break
+
                 used_list = sess_dirs.get(sess_key, [])
                 if len(used_list) >= MAX_TRADES_PER_SESSION:
                     break
@@ -794,18 +848,22 @@ def evaluate_session_bars(
 
                 long_close_pos = (bar_close - bar_low) / bar_range
                 short_close_pos = (bar_high - bar_close) / bar_range
+                ema_long_ok = (not USE_EMA_FILTER) or (bar_close > ema_val)
+                ema_short_ok = (not USE_EMA_FILTER) or (bar_close < ema_val)
 
                 raw_long = (
                     (bar_close > orh)
                     and (prev_close <= orh)
                     and (bar_close > bar_open)
                     and (long_close_pos >= MIN_CLOSE_STRENGTH)
+                    and ema_long_ok
                 )
                 raw_short = (
                     (bar_close < orl)
                     and (prev_close >= orl)
                     and (bar_close < bar_open)
                     and (short_close_pos >= MIN_CLOSE_STRENGTH)
+                    and ema_short_ok
                 )
 
                 direction: Optional[str] = None
@@ -1385,6 +1443,43 @@ def _load_latest_trade_history(
     return local_history, "Local disk (synced)"
 
 
+def _format_profit_factor(pf: Optional[float]) -> str:
+    """Format profit factor value cleanly for Telegram HTML."""
+    if pf is None:
+        return "N/A"
+    if math.isinf(pf):
+        return "∞"
+    return f"{pf:.2f}"
+
+
+def _format_session_stats_lines(trades: list[dict[str, Any]]) -> list[str]:
+    """Build By Session (Asian, London, NY) breakdown lines for /stats."""
+    lines = ["", "<b>By Session:</b>"]
+    for sess_name, _, _, _, _ in ACTIVE_SESSIONS:
+        sess_trades = [
+            t
+            for t in trades
+            if str(t.get("session", "")).strip().lower() == sess_name.lower()
+        ]
+        s = _compute_trade_stats(sess_trades)
+        if s["total"] == 0:
+            lines.append(
+                f"• <b>{html.escape(sess_name)}:</b> "
+                "<code>0 trades | 0W / 0L / 0BE | WR N/A | PF N/A | 0.00R</code>"
+            )
+        else:
+            pf_str = _format_profit_factor(s["profit_factor"])
+            flat_part = f" / {s['flats']}F" if s["flats"] > 0 else ""
+            trade_lbl = "trade" if s["total"] == 1 else "trades"
+            lines.append(
+                f"• <b>{html.escape(sess_name)}:</b> "
+                f"<code>{s['total']} {trade_lbl} | "
+                f"{s['wins']}W / {s['losses']}L / {s['bes']}BE{flat_part} | "
+                f"WR {s['win_rate']:.1f}% | PF {pf_str} | {s['total_r']:+.2f}R</code>"
+            )
+    return lines
+
+
 def get_stats_html(
     history_path: Path = TRADE_HISTORY_PATH,
     sync_github: bool = True,
@@ -1392,6 +1487,7 @@ def get_stats_html(
     """Return read-only Telegram HTML performance stats from trade_history.json."""
     trades, source = _load_latest_trade_history(history_path, sync_github=sync_github)
     stats = _compute_trade_stats(trades)
+    session_lines = _format_session_stats_lines(trades)
 
     if stats["total"] == 0:
         return "\n".join(
@@ -1402,18 +1498,13 @@ def get_stats_html(
                 "• <b>Win Rate:</b> <code>N/A</code> | <b>Profit Factor:</b> <code>N/A</code>",
                 "• <b>Net PnL:</b> <code>$0.00/oz (0.00R)</code>",
                 f"• <b>Source:</b> <code>{html.escape(source)}</code>",
+                *session_lines,
                 "",
                 "<i>No closed trades recorded yet. Stats will populate after the first trade hits TP, SL, or 20:55 UTC Hard Flat.</i>",
             ]
         )
 
-    pf = stats["profit_factor"]
-    if pf is None:
-        pf_str = "N/A"
-    elif math.isinf(pf):
-        pf_str = "∞"
-    else:
-        pf_str = f"{pf:.2f}"
+    pf_str = _format_profit_factor(stats["profit_factor"])
 
     net_pnl = stats["net_pnl_oz"]
     pnl_sign = "+" if net_pnl >= 0.0 else "-"
@@ -1430,6 +1521,7 @@ def get_stats_html(
         f"• <b>Win Rate:</b> <code>{stats['win_rate']:.1f}%</code> | <b>Profit Factor:</b> <code>{pf_str}</code>",
         f"• <b>Net PnL:</b> <code>{html.escape(net_pnl_str)}</code>",
         f"• <b>Source:</b> <code>{html.escape(source)}</code>",
+        *session_lines,
         "",
         "<b>Last 5 Closed Trades:</b>",
     ]
@@ -1644,7 +1736,9 @@ def get_market_analysis_html(
     latest_ts = df.index[-1]
     latest_close = float(df["Close"].iloc[-1])
     latest_atr = float(df["atr14"].iloc[-1])
+    latest_ema = float(df["ema200"].iloc[-1]) if "ema200" in df.columns else float("nan")
     atr_str = f"${latest_atr:.2f}" if math.isfinite(latest_atr) else "N/A"
+    ema_str, ema_bias = _format_ema_status(latest_close, latest_ema)
     today_str = now_dt.strftime("%Y-%m-%d")
     mins_now = now_dt.hour * 60 + now_dt.minute
     is_wk_now = now_dt.weekday() < 5
@@ -1700,6 +1794,7 @@ def get_market_analysis_html(
                 f"• <b>ORB Bars Closed:</b> <code>{orb_cnt} / 6</code> (min {MIN_ORB_BARS} required)",
                 f"• <b>Developing High / Low:</b> {range_line}",
                 f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+                f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
                 f"• <b>Status:</b> Waiting <code>{mins_left}m</code> for {html.escape(sess_name)} breakout window at <code>{orb_e//60:02d}:{orb_e%60:02d} UTC</code>.",
             ]
         )
@@ -1723,29 +1818,48 @@ def get_market_analysis_html(
             f"• <b>Feed / Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
         ]
 
+        orb_skip_reason: Optional[str] = None
+        rng = 0.0
         if orb_cnt > 0:
             orh = float(df.loc[orb_mask, "High"].max())
             orl = float(df.loc[orb_mask, "Low"].min())
             rng = orh - orl
             orb_ready = (orb_cnt >= MIN_ORB_BARS) and (orh > orl)
             ready_note = "" if orb_ready else f" (awaiting &gt;= {MIN_ORB_BARS} closed bars)"
+            if orb_ready:
+                _, orb_skip_reason = _evaluate_orb_range_quality(rng, latest_atr)
 
+            ratio_note = (
+                f" = <code>{rng / latest_atr:.2f}x ATR</code>"
+                if (math.isfinite(latest_atr) and latest_atr > 0.0)
+                else ""
+            )
             buy_gap = orh - latest_close
             sell_gap = latest_close - orl
+            buy_block = (
+                " [blocked: below EMA200]"
+                if (USE_EMA_FILTER and math.isfinite(latest_ema) and latest_close <= latest_ema)
+                else ""
+            )
+            sell_block = (
+                " [blocked: above EMA200]"
+                if (USE_EMA_FILTER and math.isfinite(latest_ema) and latest_close >= latest_ema)
+                else ""
+            )
             buy_txt = (
-                f"<code>+${buy_gap:.2f}</code> needed (&gt; <code>{orh:.2f}</code>)"
+                f"<code>+${buy_gap:.2f}</code> needed (&gt; <code>{orh:.2f}</code>){buy_block}"
                 if buy_gap > 0.0
-                else f"<code>+${abs(buy_gap):.2f}</code> above ORB High (needs fresh close &gt; <code>{orh:.2f}</code>)"
+                else f"<code>+${abs(buy_gap):.2f}</code> above ORB High (needs fresh close &gt; <code>{orh:.2f}</code>){buy_block}"
             )
             sell_txt = (
-                f"<code>-${sell_gap:.2f}</code> needed (&lt; <code>{orl:.2f}</code>)"
+                f"<code>-${sell_gap:.2f}</code> needed (&lt; <code>{orl:.2f}</code>){sell_block}"
                 if sell_gap > 0.0
-                else f"<code>-${abs(sell_gap):.2f}</code> below ORB Low (needs fresh close &lt; <code>{orl:.2f}</code>)"
+                else f"<code>-${abs(sell_gap):.2f}</code> below ORB Low (needs fresh close &lt; <code>{orl:.2f}</code>){sell_block}"
             )
 
             lines.extend(
                 [
-                    f"• <b>ORB High / Low:</b> <code>{orh:.2f}</code> / <code>{orl:.2f}</code> (Range: <code>${rng:.2f}</code>, <code>{orb_cnt}</code> bars{ready_note})",
+                    f"• <b>ORB High / Low:</b> <code>{orh:.2f}</code> / <code>{orl:.2f}</code> (Range: <code>${rng:.2f}</code>{ratio_note}, <code>{orb_cnt}</code> bars{ready_note})",
                     f"• <b>BUY Breakout (&gt; High):</b> {buy_txt}",
                     f"• <b>SELL Breakout (&lt; Low):</b> {sell_txt}",
                 ]
@@ -1763,6 +1877,7 @@ def get_market_analysis_html(
         lines.extend(
             [
                 f"• <b>ATR(14):</b> <code>{atr_str}</code>{risk_note}",
+                f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
                 f"• <b>{html.escape(sess_name)} Slots:</b> <code>BUY: {buy_slot} | SELL: {sell_slot}</code>",
                 f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
             ]
@@ -1780,10 +1895,35 @@ def get_market_analysis_html(
             status_msg = f"Max {MAX_TRADES_PER_SESSION} trades used for {html.escape(sess_name)} today; waiting for next session."
         elif orb_cnt < MIN_ORB_BARS:
             status_msg = f"Waiting for at least {MIN_ORB_BARS} confirmed {html.escape(sess_name)} ORB bars on feed."
+        elif orb_skip_reason == "too_tight":
+            min_req = MIN_ORB_ATR_MULT * latest_atr
+            status_msg = (
+                f"Skipped {html.escape(sess_name)}: ORB range too tight "
+                f"(<code>${rng:.2f}</code> = <code>{rng / latest_atr:.2f}x ATR</code> &lt; "
+                f"<code>{MIN_ORB_ATR_MULT:.1f}x</code> min <code>${min_req:.2f}</code>)."
+            )
+        elif orb_skip_reason == "too_wide":
+            max_allowed = MAX_ORB_ATR_MULT * latest_atr
+            status_msg = (
+                f"Skipped {html.escape(sess_name)}: ORB range too wide/exhausted "
+                f"(<code>${rng:.2f}</code> = <code>{rng / latest_atr:.2f}x ATR</code> &gt; "
+                f"<code>{MAX_ORB_ATR_MULT:.1f}x</code> max <code>${max_allowed:.2f}</code>)."
+            )
+        elif USE_EMA_FILTER and not math.isfinite(latest_ema):
+            status_msg = f"Waiting for {EMA_PERIOD} closed 5m bars to warm up EMA({EMA_PERIOD})."
         else:
+            bias_hint = (
+                "BUY only above EMA200"
+                if (USE_EMA_FILTER and latest_close > latest_ema)
+                else (
+                    "SELL only below EMA200"
+                    if (USE_EMA_FILTER and latest_close < latest_ema)
+                    else "EMA200 neutral"
+                )
+            )
             status_msg = (
                 f"Scanning closed 5m bars for strong-body breakout outside ORB "
-                f"(close strength &gt;= 65%, max spike &lt;= 3.0x ATR)."
+                f"({bias_hint}, close strength &gt;= 65%, max spike &lt;= 3.0x ATR)."
             )
         lines.append(f"• <b>Status:</b> {status_msg}")
         return "\n".join(lines)
@@ -1816,6 +1956,7 @@ def get_market_analysis_html(
             f"• <b>Time:</b> <code>{now_str}</code>",
             f"• <b>Feed / Last Closed Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
             f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+            f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
             f"• <b>Previous Session ORB:</b> {prev_line}",
             f"• <b>Next ORB Window:</b> <code>{html.escape(next_name)}</code> in <code>{countdown_str}</code> (<code>{next_dt.strftime('%m-%d %H:%M UTC')}</code>)",
             f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
@@ -1859,9 +2000,11 @@ def run_dry_run() -> int:
     print(f"Current UTC Time     : {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
     print(f"Session Status       : {_describe_current_session_status(now_utc)}")
     print(f"Active Feed          : {active_ticker} ({len(df)} closed 5m bars)")
+    latest_ema_val = float(df["ema200"].iloc[-1]) if "ema200" in df.columns else float("nan")
+    ema_disp = f"{latest_ema_val:.2f}" if math.isfinite(latest_ema_val) else "N/A"
     print(
         f"Latest Closed Bar    : {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} "
-        f"(Close={df['Close'].iloc[-1]:.2f}, ATR14={df['atr14'].iloc[-1]:.2f})"
+        f"(Close={df['Close'].iloc[-1]:.2f}, ATR14={df['atr14'].iloc[-1]:.2f}, EMA200={ema_disp})"
     )
 
     if latest_sess_row is not None and latest_sess_name is not None and latest_sess_ts is not None:

@@ -15,6 +15,11 @@ int    min_orb_bars    = input.int(4, "Min 5m Bars to Validate ORB", minval=1, m
 string GRP_FILT = "2. Entry Filters"
 bool   use_wick_filt = input.bool(true,  "Require Strong Body Close (Anti-Fakeout Wick Filter)", group=GRP_FILT)
 float  min_close_pos = input.float(0.65, "Min Body Close Strength (Top/Bottom 35%)", minval=0.50, maxval=0.95, step=0.05, group=GRP_FILT)
+bool   use_ema_filt  = input.bool(true,  "Require 200 EMA Trend Alignment", group=GRP_FILT)
+int    ema_len       = input.int(200,    "Trend EMA Length", minval=1, group=GRP_FILT)
+bool   use_orb_filt  = input.bool(true,  "Filter Dead / Exhausted ORB Ranges (x ATR)", group=GRP_FILT)
+float  min_orb_atr   = input.float(0.5,  "Min ORB Range (x ATR)", minval=0.0, step=0.1, group=GRP_FILT)
+float  max_orb_atr   = input.float(3.0,  "Max ORB Range (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
 bool   use_vwap      = input.bool(false, "Require Daily UTC VWAP Alignment", group=GRP_FILT)
 float  max_spike     = input.float(3.0,  "Max News-Spike Candle (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
 
@@ -31,6 +36,7 @@ int    flat_min     = input.int(55, "Hard Flat Minute (UTC)", minval=0, maxval=5
 
 string GRP_VIS  = "4. Visuals & Dashboard"
 bool   show_orb_box    = input.bool(true, "Draw Session Opening Range Boxes & Lines", group=GRP_VIS)
+bool   show_ema        = input.bool(true, "Plot Trend EMA(200)", group=GRP_VIS)
 bool   show_vwap       = input.bool(false, "Plot Daily Session VWAP (UTC)", group=GRP_VIS)
 bool   show_levels     = input.bool(true, "Draw Virtual Trade Lines & Boxes", group=GRP_VIS)
 bool   show_milestones = input.bool(true, "Show TP / SL / BE / Flat Labels", group=GRP_VIS)
@@ -43,6 +49,7 @@ int   utc_day_id     = year(time, "UTC") * 10000 + month(time, "UTC") * 100 + da
 bool  is_new_utc_day = barstate.isfirst or (utc_day_id != nz(utc_day_id[1], utc_day_id))
 float session_vwap   = ta.vwap(hlc3, is_new_utc_day)
 float atr14          = ta.atr(atr_len)
+float ema200         = ta.ema(close, ema_len)
 
 int  utc_dow           = dayofweek(time, "UTC")
 bool is_weekday        = utc_dow != dayofweek.saturday and utc_dow != dayofweek.sunday
@@ -427,12 +434,17 @@ if barstate.isconfirmed
     // -------------------------------------------------------------------------
     float bar_range     = high - low
     bool  orb_valid     = (active_sess_id != 0) and (bar_sess_id == active_sess_id) and (utc_day_id == active_sess_day) and (orb_bars >= min_orb_bars) and not na(orb_high) and not na(orb_low) and (orb_high > orb_low)
+    float orb_range     = orb_valid ? (orb_high - orb_low) : na
+    bool  orb_rng_ok    = not use_orb_filt or (not na(orb_range) and not na(atr14) and atr14 > 0.0 and (orb_range >= min_orb_atr * atr14) and (orb_range <= max_orb_atr * atr14))
     bool  atr_ok        = not na(atr14) and atr14 > 0.0 and bar_range > 0.0 and (bar_range <= max_spike * atr14)
+    bool  ema_ready     = not use_ema_filt or not na(ema200)
     bool  vwap_ready    = not use_vwap or not na(session_vwap)
     bool  not_sl_paused = not (paused_sess_day == utc_day_id and paused_sess_id == active_sess_id)
-    bool  can_enter     = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and not_sl_paused and (sess_trades < max_sess_trades) and orb_valid and atr_ok and vwap_ready and not na(close[1])
+    bool  can_enter     = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and not_sl_paused and (sess_trades < max_sess_trades) and orb_valid and orb_rng_ok and atr_ok and ema_ready and vwap_ready and not na(close[1])
 
     if can_enter
+        bool  ema_long_ok     = not use_ema_filt or (close > ema200)
+        bool  ema_short_ok    = not use_ema_filt or (close < ema200)
         bool  vwap_long_ok    = not use_vwap or (close > session_vwap)
         bool  vwap_short_ok   = not use_vwap or (close < session_vwap)
         float long_close_pos  = (close - low) / bar_range
@@ -440,8 +452,8 @@ if barstate.isconfirmed
         bool  long_wick_ok    = not use_wick_filt or (long_close_pos >= min_close_pos)
         bool  short_wick_ok   = not use_wick_filt or (short_close_pos >= min_close_pos)
 
-        bool raw_long  = (close > orb_high) and (close[1] <= orb_high) and (close > open) and not sess_used_long  and long_wick_ok  and vwap_long_ok
-        bool raw_short = (close < orb_low)  and (close[1] >= orb_low)  and (close < open) and not sess_used_short and short_wick_ok and vwap_short_ok
+        bool raw_long  = (close > orb_high) and (close[1] <= orb_high) and (close > open) and not sess_used_long  and long_wick_ok  and ema_long_ok  and vwap_long_ok
+        bool raw_short = (close < orb_low)  and (close[1] >= orb_low)  and (close < open) and not sess_used_short and short_wick_ok and ema_short_ok and vwap_short_ok
 
         long_signal  := raw_long
         short_signal := raw_short and not raw_long
@@ -513,10 +525,12 @@ if barstate.islast
 // =============================================================================
 // 4. Chart Plots & Signals
 // =============================================================================
+plot(show_ema  ? ema200       : na, title="Trend EMA(200)",     color=color.new(#F59E0B, 15), linewidth=2)
 plot(show_vwap ? session_vwap : na, title="Daily Session VWAP", color=color.new(#2962FF, 20), linewidth=1)
 
 // Data-Window plots powering dynamic {{plot("...")}} alert placeholders
 plot(atr14,       title="ATR14",    display=display.data_window)
+plot(ema200,      title="EMA200",   display=display.data_window)
 plot(orb_high,    title="ORB High", display=display.data_window)
 plot(orb_low,     title="ORB Low",  display=display.data_window)
 plot(alert_entry, title="Entry",    display=display.data_window)
@@ -530,7 +544,7 @@ plotshape(short_signal, title="SELL Signal", style=shape.labeldown, location=loc
 // =============================================================================
 // 5. Top-Right Status Dashboard
 // =============================================================================
-var table dash = table.new(position.top_right, 2, 7, bgcolor=color.new(#0F172A, 12), border_color=color.new(#334155, 20), border_width=1, frame_color=color.new(#334155, 0), frame_width=1)
+var table dash = table.new(position.top_right, 2, 8, bgcolor=color.new(#0F172A, 12), border_color=color.new(#334155, 20), border_width=1, frame_color=color.new(#334155, 0), frame_width=1)
 
 if show_dashboard and barstate.islast
     string pos_txt = trade_dir == 1 ? (be_shifted ? "LONG (BE)" : "LONG OPEN") : (trade_dir == -1 ? (be_shifted ? "SHORT (BE)" : "SHORT OPEN") : "FLAT")
@@ -551,11 +565,17 @@ if show_dashboard and barstate.islast
         sess_txt := "NY BO"
     color  sess_col = in_orb_build ? f_sess_color(bar_sess_id) : (in_breakout_win ? color.new(#00E676, 0) : color.new(#94A3B8, 0))
 
-    bool   has_orb  = (active_sess_id != 0) and (bar_sess_id == active_sess_id) and (utc_day_id == active_sess_day) and not na(orb_high) and not na(orb_low)
-    string orb_txt  = has_orb ? "$" + str.tostring(orb_high - orb_low, "#0.00") : "N/A"
-    color  orb_col  = has_orb ? f_sess_color(active_sess_id) : color.new(#94A3B8, 0)
+    bool   has_orb      = (active_sess_id != 0) and (bar_sess_id == active_sess_id) and (utc_day_id == active_sess_day) and not na(orb_high) and not na(orb_low)
+    float  cur_orb_rng  = has_orb ? (orb_high - orb_low) : na
+    bool   orb_tight    = has_orb and use_orb_filt and not na(atr14) and atr14 > 0.0 and cur_orb_rng < min_orb_atr * atr14
+    bool   orb_wide     = has_orb and use_orb_filt and not na(atr14) and atr14 > 0.0 and cur_orb_rng > max_orb_atr * atr14
+    string orb_tag      = orb_tight ? " (TIGHT)" : (orb_wide ? " (WIDE)" : "")
+    string orb_txt      = has_orb ? "$" + str.tostring(cur_orb_rng, "#0.00") + orb_tag : "N/A"
+    color  orb_col      = (orb_tight or orb_wide) ? color.new(#FF5252, 0) : (has_orb ? f_sess_color(active_sess_id) : color.new(#94A3B8, 0))
 
     string atr_txt  = not na(atr14) ? "$" + str.tostring(atr14, "#0.00") : "N/A"
+    string ema_txt  = not na(ema200) ? ((close > ema200 ? "Bullish > $" : (close < ema200 ? "Bearish < $" : "Neutral $")) + str.tostring(ema200, "#0.00")) : "Warming up"
+    color  ema_col  = not na(ema200) ? (close > ema200 ? color.new(#00E676, 0) : (close < ema200 ? color.new(#FF5252, 0) : color.new(#94A3B8, 0))) : color.new(#94A3B8, 0)
     float  wr_pct   = closed_trades > 0 ? (float(win_trades) / float(closed_trades)) * 100.0 : 0.0
     string wr_txt   = str.tostring(wr_pct, "#0.0") + "% (" + str.tostring(win_trades) + "/" + str.tostring(closed_trades) + ")"
     color  wr_col   = closed_trades == 0 ? color.new(#94A3B8, 0) : (wr_pct >= 50.0 ? color.new(#00E676, 0) : color.new(#FFB300, 0))
@@ -575,14 +595,17 @@ if show_dashboard and barstate.islast
     table.cell(dash, 0, 3, "5m ATR(14)",      text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
     table.cell(dash, 1, 3, atr_txt,           text_color=color.new(#38BDF8, 0), text_size=size.small, text_halign=text.align_right)
 
-    table.cell(dash, 0, 4, "Win Rate",        text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
-    table.cell(dash, 1, 4, wr_txt,            text_color=wr_col,                text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 4, "EMA(200) Bias",   text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 4, ema_txt,           text_color=ema_col,               text_size=size.small, text_halign=text.align_right)
 
-    table.cell(dash, 0, 5, "Closed Trades",   text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
-    table.cell(dash, 1, 5, str.tostring(closed_trades), text_color=color.white, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 5, "Win Rate",        text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 5, wr_txt,            text_color=wr_col,                text_size=size.small, text_halign=text.align_right)
 
-    table.cell(dash, 0, 6, "Profit Factor",   text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
-    table.cell(dash, 1, 6, pf_txt,            text_color=pf_col,                text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 6, "Closed Trades",   text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 6, str.tostring(closed_trades), text_color=color.white, text_size=size.small, text_halign=text.align_right)
+
+    table.cell(dash, 0, 7, "Profit Factor",   text_color=color.new(#CBD5E1, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 7, pf_txt,            text_color=pf_col,                text_size=size.small, text_halign=text.align_right)
 
 // =============================================================================
 // 6. Live Bar-Close Alert Conditions
