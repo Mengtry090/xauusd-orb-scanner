@@ -20,6 +20,8 @@ int    ema_len       = input.int(200,    "Trend EMA Length", minval=1, group=GRP
 bool   use_orb_filt  = input.bool(true,  "Filter Dead / Exhausted ORB Ranges (x ATR)", group=GRP_FILT)
 float  min_orb_atr   = input.float(0.5,  "Min ORB Range (x ATR)", minval=0.0, step=0.1, group=GRP_FILT)
 float  max_orb_atr   = input.float(3.0,  "Max ORB Range (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
+int    confirm_bars  = input.int(1,      "Breakout Confirm Closes", minval=1, maxval=3, group=GRP_FILT)
+float  brk_buf_atr   = input.float(0.10, "Breakout Buffer (x ATR)", minval=0.0, maxval=0.5, step=0.05, group=GRP_FILT)
 bool   use_vwap      = input.bool(false, "Require Daily UTC VWAP Alignment", group=GRP_FILT)
 float  max_spike     = input.float(3.0,  "Max News-Spike Candle (x ATR)", minval=0.5, step=0.1, group=GRP_FILT)
 
@@ -440,9 +442,20 @@ if barstate.isconfirmed
     bool  ema_ready     = not use_ema_filt or not na(ema200)
     bool  vwap_ready    = not use_vwap or not na(session_vwap)
     bool  not_sl_paused = not (paused_sess_day == utc_day_id and paused_sess_id == active_sess_id)
-    bool  can_enter     = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and not_sl_paused and (sess_trades < max_sess_trades) and orb_valid and orb_rng_ok and atr_ok and ema_ready and vwap_ready and not na(close[1])
+    bool  can_enter     = was_flat_at_open and not closed_on_bar and in_breakout_win and not is_hard_flat_time and not_sl_paused and (sess_trades < max_sess_trades) and orb_valid and orb_rng_ok and atr_ok and ema_ready and vwap_ready and not na(close[confirm_bars])
 
     if can_enter
+        float brk_buf         = atr14 * brk_buf_atr
+        float buy_level       = orb_high + brk_buf
+        float sell_level      = orb_low  - brk_buf
+        bool  long_streak_ok  = close[confirm_bars] <= buy_level
+        bool  short_streak_ok = close[confirm_bars] >= sell_level
+        for i = 0 to confirm_bars - 1
+            if close[i] <= buy_level
+                long_streak_ok := false
+            if close[i] >= sell_level
+                short_streak_ok := false
+
         bool  ema_long_ok     = not use_ema_filt or (close > ema200)
         bool  ema_short_ok    = not use_ema_filt or (close < ema200)
         bool  vwap_long_ok    = not use_vwap or (close > session_vwap)
@@ -452,8 +465,8 @@ if barstate.isconfirmed
         bool  long_wick_ok    = not use_wick_filt or (long_close_pos >= min_close_pos)
         bool  short_wick_ok   = not use_wick_filt or (short_close_pos >= min_close_pos)
 
-        bool raw_long  = (close > orb_high) and (close[1] <= orb_high) and (close > open) and not sess_used_long  and long_wick_ok  and ema_long_ok  and vwap_long_ok
-        bool raw_short = (close < orb_low)  and (close[1] >= orb_low)  and (close < open) and not sess_used_short and short_wick_ok and ema_short_ok and vwap_short_ok
+        bool raw_long  = long_streak_ok  and (close > open) and not sess_used_long  and long_wick_ok  and ema_long_ok  and vwap_long_ok
+        bool raw_short = short_streak_ok and (close < open) and not sess_used_short and short_wick_ok and ema_short_ok and vwap_short_ok
 
         long_signal  := raw_long
         short_signal := raw_short and not raw_long

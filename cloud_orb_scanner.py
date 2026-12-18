@@ -56,6 +56,8 @@ USE_EMA_FILTER = True
 EMA_PERIOD = 200
 MIN_ORB_ATR_MULT = 0.5
 MAX_ORB_ATR_MULT = 3.0
+CONFIRM_BARS = 1
+BREAKOUT_BUFFER_ATR_MULT = 0.10
 SL_ATR_MULT = 1.25
 TP_ATR_MULT = 2.50
 BE_TRIGGER_R = 1.0
@@ -806,12 +808,13 @@ def evaluate_session_bars(
                     sl_streak["paused_session"] = None
 
         bar_range = bar_high - bar_low
+        confirm_bars = max(1, int(CONFIRM_BARS))
         ema_val = (
             float(df["ema200"].iloc[k]) if "ema200" in df.columns else float("nan")
         )
         ema_ready = (not USE_EMA_FILTER) or math.isfinite(ema_val)
         if (
-            k >= 1
+            k >= confirm_bars
             and (full_history or day_str == today_str)
             and active_trade is None
             and is_wk
@@ -822,7 +825,6 @@ def evaluate_session_bars(
             and bar_range > 0.0
             and bar_range <= MAX_SPIKE_ATR_MULT * atr_val
         ):
-            prev_close = float(df["Close"].iloc[k - 1])
             for sess_name, _, _, tr_start, tr_end in ACTIVE_SESSIONS:
                 if not (tr_start <= mins < tr_end):
                     continue
@@ -850,21 +852,34 @@ def evaluate_session_bars(
                     break
                 used_dirs = set(used_list)
 
+                brk_buf = max(0.0, float(BREAKOUT_BUFFER_ATR_MULT)) * atr_val
+                buy_level = orh + brk_buf
+                sell_level = orl - brk_buf
+                recent_closes = [
+                    float(df["Close"].iloc[k - i]) for i in range(confirm_bars)
+                ]
+                pre_streak_close = float(df["Close"].iloc[k - confirm_bars])
+
+                long_streak_ok = all(c > buy_level for c in recent_closes) and (
+                    pre_streak_close <= buy_level
+                )
+                short_streak_ok = all(c < sell_level for c in recent_closes) and (
+                    pre_streak_close >= sell_level
+                )
+
                 long_close_pos = (bar_close - bar_low) / bar_range
                 short_close_pos = (bar_high - bar_close) / bar_range
                 ema_long_ok = (not USE_EMA_FILTER) or (bar_close > ema_val)
                 ema_short_ok = (not USE_EMA_FILTER) or (bar_close < ema_val)
 
                 raw_long = (
-                    (bar_close > orh)
-                    and (prev_close <= orh)
+                    long_streak_ok
                     and (bar_close > bar_open)
                     and (long_close_pos >= MIN_CLOSE_STRENGTH)
                     and ema_long_ok
                 )
                 raw_short = (
-                    (bar_close < orl)
-                    and (prev_close >= orl)
+                    short_streak_ok
                     and (bar_close < bar_open)
                     and (short_close_pos >= MIN_CLOSE_STRENGTH)
                     and ema_short_ok
