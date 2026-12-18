@@ -5,6 +5,7 @@ Listens via Telegram Bot API `getUpdates` (restricted strictly to
 - `/signal`, `/position` -> live `get_current_signal_html()` active trade / FLAT report
 - `/status`, `/analyze`, `/orb` -> live `get_market_analysis_html()` report
 - `/stats`, `/perf` -> live `get_stats_html()` closed-trade performance report
+- `/today` -> live `get_daily_recap_html()` today's UTC recap report
 - `/help` -> brief command reference
 """
 
@@ -26,6 +27,7 @@ from cloud_orb_scanner import (
     TELEGRAM_API_BASE,
     _get_telegram_config,
     get_current_signal_html,
+    get_daily_recap_html,
     get_market_analysis_html,
     get_stats_html,
 )
@@ -107,6 +109,7 @@ def _help_html() -> str:
             "• /status — Live market, ORB range, breakout distances, and session slots",
             "• /signal — Active holding signal (entry, PnL, SL/TP) or FLAT status",
             "• /stats — Performance summary (Win Rate, Profit Factor, Net PnL, last 5 trades)",
+            "• /today — Today's UTC closed-trade recap & session breakdown",
             "• /orb — Quick alias for live ORB status report",
             "• /help — Show this command list",
         ]
@@ -167,6 +170,7 @@ def _register_bot_menu(client: httpx.Client, bot_token: str) -> None:
                     {"command": "signal", "description": "Active trade or FLAT status"},
                     {"command": "stats", "description": "Performance stats & recent trades"},
                     {"command": "perf", "description": "Alias for /stats"},
+                    {"command": "today", "description": "Today's UTC trade recap"},
                     {"command": "orb", "description": "Current Opening Range details"},
                     {"command": "help", "description": "List available commands"},
                 ]
@@ -236,6 +240,18 @@ def _handle_update(
                 f"<code>{html.escape(str(exc))}</code>"
             )
         _send_html_message(client, bot_token, allowed_chat_id, stats_html)
+    elif cmd == "/today":
+        logger.info("Handling %s for authorized chat", cmd)
+        _send_typing(client, bot_token, allowed_chat_id)
+        try:
+            recap_html = get_daily_recap_html()
+        except Exception as exc:
+            logger.exception("Daily recap failed for %s", cmd)
+            recap_html = (
+                f"⚠️ <b>Daily Recap Error</b>\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+        _send_html_message(client, bot_token, allowed_chat_id, recap_html)
     elif cmd in ("/help", "/start"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_html_message(client, bot_token, allowed_chat_id, _help_html())

@@ -372,6 +372,8 @@ def _empty_state() -> dict[str, Any]:
         "active_trade": None,
         "last_state_bar": None,
         "sl_streak": {"date": None, "count": 0, "paused_session": None},
+        "last_daily_recap_date": None,
+        "last_weekly_recap_date": None,
     }
 
 
@@ -429,6 +431,8 @@ def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
         "active_trade": state.get("active_trade"),
         "last_state_bar": state.get("last_state_bar"),
         "sl_streak": norm_streak,
+        "last_daily_recap_date": state.get("last_daily_recap_date"),
+        "last_weekly_recap_date": state.get("last_weekly_recap_date"),
     }
     new_json = json.dumps(normalized, indent=2) + "\n"
     if path.exists():
@@ -1547,6 +1551,155 @@ def get_stats_html(
     return "\n".join(lines)
 
 
+def _trade_utc_date(trade: dict[str, Any]) -> Optional[datetime.date]:
+    """Return the UTC calendar date of a closed trade (using exit_time, fallback entry_time)."""
+    ts = _parse_utc_timestamp(trade.get("exit_time") or trade.get("entry_time"))
+    return ts.date() if ts is not None else None
+
+
+def _parse_target_utc_date(raw_date: Optional[str]) -> datetime.date:
+    """Parse optional 'YYYY-MM-DD' date string, defaulting to today in UTC."""
+    if raw_date is None or not str(raw_date).strip():
+        return datetime.now(timezone.utc).date()
+    return datetime.strptime(str(raw_date).strip(), "%Y-%m-%d").date()
+
+
+def _format_pnl_oz_and_r(net_pnl: float, total_r: float) -> str:
+    """Format Net PnL in $/oz and R-multiple cleanly."""
+    pnl_sign = "+" if net_pnl > 0.0 else ("-" if net_pnl < 0.0 else "")
+    return f"{pnl_sign}${abs(net_pnl):.2f}/oz ({total_r:+.2f}R)"
+
+
+def _format_w_l_be_summary(stats: dict[str, Any]) -> str:
+    """Format `W / L / BE` summary (plus FLAT if present)."""
+    summary = f"{stats['wins']}W / {stats['losses']}L / {stats['bes']}BE"
+    if stats["flats"] > 0:
+        summary += f" / {stats['flats']}F"
+    return summary
+
+
+def _build_daily_recap_html(
+    trades: list[dict[str, Any]],
+    target_date_utc: Optional[str] = None,
+) -> str:
+    """Build Daily Recap Telegram HTML from a list of closed trade dicts."""
+    target_date = _parse_target_utc_date(target_date_utc)
+    target_str = target_date.strftime("%Y-%m-%d")
+    day_trades = [t for t in trades if _trade_utc_date(t) == target_date]
+    stats = _compute_trade_stats(day_trades)
+    session_lines = _format_session_stats_lines(day_trades)
+
+    wr_str = f"{stats['win_rate']:.1f}%" if stats["total"] > 0 else "N/A"
+    net_str = _format_pnl_oz_and_r(stats["net_pnl_oz"], stats["total_r"])
+
+    lines = [
+        f"📅 <b>XAUUSD ORB Daily Recap — {target_str} (UTC)</b>",
+        "",
+        f"• <b>Total Trades Today:</b> <code>{stats['total']}</code> (<code>{_format_w_l_be_summary(stats)}</code>)",
+        f"• <b>Win Rate:</b> <code>{wr_str}</code>",
+        f"• <b>Net PnL:</b> <code>{html.escape(net_str)}</code>",
+        *session_lines,
+        "",
+    ]
+
+    if not day_trades:
+        lines.append("<i>No closed trades recorded today.</i>")
+    else:
+        lines.append("<b>Today's Closed Trades:</b>")
+        for trade in day_trades:
+            res = str(trade.get("result", "FLAT")).upper()
+            res_emoji = (
+                "✅"
+                if res == "TP"
+                else ("❌" if res == "SL" else ("🛡️" if res == "BE" else "⏹"))
+            )
+            ts = _parse_utc_timestamp(trade.get("exit_time") or trade.get("entry_time"))
+            time_str = ts.strftime("%H:%M UTC") if ts is not None else "?"
+            sess = str(trade.get("session", "?"))
+            direction = str(trade.get("direction", "?")).upper()
+            r_val = float(trade.get("r_multiple", 0.0))
+            lines.append(
+                f"• {res_emoji} <code>{html.escape(sess)}</code> <code>{html.escape(direction)}</code> | "
+                f"<b>{html.escape(res)}</b> (<code>{r_val:+.2f}R</code>) @ <code>{html.escape(time_str)}</code>"
+            )
+
+    return "\n".join(lines)
+
+
+def get_daily_recap_html(
+    target_date_utc: Optional[str] = None,
+    history_path: Path = TRADE_HISTORY_PATH,
+    sync_github: bool = True,
+) -> str:
+    """Return read-only Telegram HTML Daily Recap for `target_date_utc` (default today UTC)."""
+    trades, _ = _load_latest_trade_history(history_path, sync_github=sync_github)
+    return _build_daily_recap_html(trades, target_date_utc=target_date_utc)
+
+
+def _build_weekly_recap_html(
+    trades: list[dict[str, Any]],
+    reference_date_utc: Optional[str] = None,
+) -> str:
+    """Build Mon-Fri Weekly Recap Telegram HTML from a list of closed trade dicts."""
+    ref_date = _parse_target_utc_date(reference_date_utc)
+    monday = ref_date - timedelta(days=ref_date.weekday())
+    friday = monday + timedelta(days=4)
+
+    week_trades = [
+        t
+        for t in trades
+        if (td := _trade_utc_date(t)) is not None and monday <= td <= friday
+    ]
+    stats = _compute_trade_stats(week_trades)
+    session_lines = _format_session_stats_lines(week_trades)
+
+    wr_str = f"{stats['win_rate']:.1f}%" if stats["total"] > 0 else "N/A"
+    pf_str = _format_profit_factor(stats["profit_factor"])
+    net_str = _format_pnl_oz_and_r(stats["net_pnl_oz"], stats["total_r"])
+
+    best_session_line = "• <b>Best Session:</b> <code>N/A (no closed trades this week)</code>"
+    session_candidates: list[tuple[float, float, int, str]] = []
+    for sess_name, _, _, _, _ in ACTIVE_SESSIONS:
+        sess_trades = [
+            t
+            for t in week_trades
+            if str(t.get("session", "")).strip().lower() == sess_name.lower()
+        ]
+        if not sess_trades:
+            continue
+        s = _compute_trade_stats(sess_trades)
+        session_candidates.append(
+            (s["total_r"], s["win_rate"], s["total"], sess_name)
+        )
+    if session_candidates:
+        best_r, best_wr, best_cnt, best_name = max(session_candidates)
+        best_session_line = (
+            f"• <b>Best Session:</b> <code>{html.escape(best_name)} "
+            f"({best_r:+.2f}R | WR {best_wr:.1f}% | {best_cnt} trade{'s' if best_cnt != 1 else ''})</code>"
+        )
+
+    lines = [
+        "📊 <b>XAUUSD ORB Weekly Recap (Mon–Fri)</b>",
+        f"• <b>Week:</b> <code>{monday.isoformat()} to {friday.isoformat()} UTC</code>",
+        f"• <b>Total Trades:</b> <code>{stats['total']}</code> (<code>{_format_w_l_be_summary(stats)}</code>)",
+        f"• <b>Win Rate:</b> <code>{wr_str}</code> | <b>Profit Factor:</b> <code>{pf_str}</code>",
+        f"• <b>Net PnL:</b> <code>{html.escape(net_str)}</code>",
+        best_session_line,
+        *session_lines,
+    ]
+    return "\n".join(lines)
+
+
+def get_weekly_recap_html(
+    reference_date_utc: Optional[str] = None,
+    history_path: Path = TRADE_HISTORY_PATH,
+    sync_github: bool = True,
+) -> str:
+    """Return read-only Telegram HTML Weekly Recap (Mon-Fri UTC) for `reference_date_utc`."""
+    trades, _ = _load_latest_trade_history(history_path, sync_github=sync_github)
+    return _build_weekly_recap_html(trades, reference_date_utc=reference_date_utc)
+
+
 def _load_latest_state(
     state_path: Path = STATE_PATH,
     sync_github: bool = True,
@@ -2042,12 +2195,106 @@ def run_dry_run() -> int:
     return 0
 
 
-def run_once(
+RECAP_SEND_HOUR_UTC = 21
+
+
+def _maybe_send_scheduled_recaps(
+    state: dict[str, Any],
+    running_history: list[dict[str, Any]],
+    now_utc: datetime,
+    bot_token: str,
+    chat_id: str,
+) -> bool:
+    """Send Daily Recap at >= 21:00 UTC (Mon-Fri) and Weekly Recap on Fridays, once each."""
+    if now_utc.weekday() >= 5 or now_utc.hour < RECAP_SEND_HOUR_UTC:
+        return False
+
+    today_str = now_utc.strftime("%Y-%m-%d")
+    changed = False
+
+    if state.get("last_daily_recap_date") != today_str:
+        daily_html = _build_daily_recap_html(running_history, target_date_utc=today_str)
+        msg_id = send_telegram_html(daily_html, bot_token=bot_token, chat_id=chat_id)
+        state["last_daily_recap_date"] = today_str
+        changed = True
+        logger.info("Sent Daily Recap for %s (msg_id=%s)", today_str, msg_id)
+
+    if now_utc.weekday() == 4 and state.get("last_weekly_recap_date") != today_str:
+        weekly_html = _build_weekly_recap_html(running_history, reference_date_utc=today_str)
+        msg_id = send_telegram_html(weekly_html, bot_token=bot_token, chat_id=chat_id)
+        state["last_weekly_recap_date"] = today_str
+        changed = True
+        logger.info("Sent Weekly Recap for week ending %s (msg_id=%s)", today_str, msg_id)
+
+    return changed
+
+
+def run_daily_recap(
+    target_date_utc: Optional[str] = None,
     state_path: Path = STATE_PATH,
     history_path: Path = TRADE_HISTORY_PATH,
 ) -> int:
-    """Single-pass execution for GitHub Actions cron / manual dispatch."""
+    """Send Daily Recap HTML to Telegram for `target_date_utc` (default today UTC)."""
     now_utc = datetime.now(timezone.utc)
+    bot_token, chat_id = _get_telegram_config()
+    if not bot_token or not chat_id:
+        logger.error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.")
+        return 1
+    target_str = _parse_target_utc_date(target_date_utc).strftime("%Y-%m-%d")
+    recap_html = get_daily_recap_html(
+        target_date_utc=target_str,
+        history_path=history_path,
+        sync_github=True,
+    )
+    msg_id = send_telegram_html(recap_html, bot_token=bot_token, chat_id=chat_id)
+    logger.info("Sent Daily Recap for %s (msg_id=%s)", target_str, msg_id)
+    if now_utc.hour >= RECAP_SEND_HOUR_UTC and target_str == now_utc.strftime("%Y-%m-%d"):
+        state = load_state(state_path)
+        if state.get("last_daily_recap_date") != target_str:
+            state["last_daily_recap_date"] = target_str
+            save_state(state, state_path)
+    return 0
+
+
+def run_weekly_recap(
+    reference_date_utc: Optional[str] = None,
+    state_path: Path = STATE_PATH,
+    history_path: Path = TRADE_HISTORY_PATH,
+) -> int:
+    """Send Weekly Recap HTML (Mon-Fri UTC) to Telegram."""
+    now_utc = datetime.now(timezone.utc)
+    bot_token, chat_id = _get_telegram_config()
+    if not bot_token or not chat_id:
+        logger.error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.")
+        return 1
+    ref_str = _parse_target_utc_date(reference_date_utc).strftime("%Y-%m-%d")
+    recap_html = get_weekly_recap_html(
+        reference_date_utc=ref_str,
+        history_path=history_path,
+        sync_github=True,
+    )
+    msg_id = send_telegram_html(recap_html, bot_token=bot_token, chat_id=chat_id)
+    logger.info("Sent Weekly Recap for %s (msg_id=%s)", ref_str, msg_id)
+    if now_utc.hour >= RECAP_SEND_HOUR_UTC and ref_str == now_utc.strftime("%Y-%m-%d"):
+        state = load_state(state_path)
+        if state.get("last_weekly_recap_date") != ref_str:
+            state["last_weekly_recap_date"] = ref_str
+            save_state(state, state_path)
+    return 0
+
+
+def run_once(
+    state_path: Path = STATE_PATH,
+    history_path: Path = TRADE_HISTORY_PATH,
+    now_utc: Optional[datetime] = None,
+) -> int:
+    """Single-pass execution for GitHub Actions cron / manual dispatch."""
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
     bot_token, chat_id = _get_telegram_config()
     if not bot_token or not chat_id:
         logger.error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.")
@@ -2172,6 +2419,9 @@ def run_once(
                 edited,
             )
 
+    if _maybe_send_scheduled_recaps(state, running_history, now_utc, bot_token, chat_id):
+        state_changed = True
+
     if newly_closed:
         hist_written = save_trade_history(running_history, history_path)
         logger.info("Trade history updated in %s (written=%s)", history_path.name, hist_written)
@@ -2240,10 +2490,24 @@ def main() -> int:
         action="store_true",
         help="Verify live feed and print session status, ORB/ATR, and sample Telegram HTML without sending.",
     )
+    mode_group.add_argument(
+        "--daily-recap",
+        action="store_true",
+        help="Send today's UTC Daily Recap HTML to Telegram and exit.",
+    )
+    mode_group.add_argument(
+        "--weekly-recap",
+        action="store_true",
+        help="Send this week's Mon-Fri UTC Weekly Recap HTML to Telegram and exit.",
+    )
     args = parser.parse_args()
 
     if args.dry_run:
         return run_dry_run()
+    if args.daily_recap:
+        return run_daily_recap()
+    if args.weekly_recap:
+        return run_weekly_recap()
     if args.loop:
         return run_loop()
     return run_once()
