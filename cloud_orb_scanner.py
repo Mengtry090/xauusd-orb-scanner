@@ -376,6 +376,8 @@ def _empty_state() -> dict[str, Any]:
         "sl_streak": {"date": None, "count": 0, "paused_session": None},
         "last_daily_recap_date": None,
         "last_weekly_recap_date": None,
+        "manual_paused": False,
+        "last_scan_utc": None,
     }
 
 
@@ -385,6 +387,7 @@ def _normalize_state_dict(data: Any) -> Optional[dict[str, Any]]:
         return None
     base = _empty_state()
     base.update(data)
+    base["manual_paused"] = bool(base.get("manual_paused", False))
     if base.get("active_trade") is None and isinstance(data.get("position"), dict):
         base["active_trade"] = data["position"]
     streak = base.get("sl_streak")
@@ -435,6 +438,8 @@ def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> bool:
         "sl_streak": norm_streak,
         "last_daily_recap_date": state.get("last_daily_recap_date"),
         "last_weekly_recap_date": state.get("last_weekly_recap_date"),
+        "manual_paused": bool(state.get("manual_paused", False)),
+        "last_scan_utc": state.get("last_scan_utc"),
     }
     new_json = json.dumps(normalized, indent=2) + "\n"
     if path.exists():
@@ -757,6 +762,7 @@ def evaluate_session_bars(
             return [], [], False
         start_idx = int(np.argmax(mask))
 
+    manual_paused = bool(state.get("manual_paused", False))
     signals: list[ORBSignal] = []
     closed_trades: list[dict[str, Any]] = []
     state_changed = False
@@ -814,7 +820,8 @@ def evaluate_session_bars(
         )
         ema_ready = (not USE_EMA_FILTER) or math.isfinite(ema_val)
         if (
-            k >= confirm_bars
+            not manual_paused
+            and k >= confirm_bars
             and (full_history or day_str == today_str)
             and active_trade is None
             and is_wk
@@ -1341,24 +1348,18 @@ def fetch_live_spot_price(now_utc: Optional[datetime] = None) -> tuple[float, st
     return float(df_raw["Close"].iloc[-1]), f"{active_ticker} (Last Closed)"
 
 
-def _parse_state_freshness(state: dict[str, Any]) -> tuple[float, int]:
-    """Return comparable (epoch_seconds, sent_signals_count) for state freshness."""
+def _parse_state_freshness(state: dict[str, Any]) -> tuple[float, float, int]:
+    """Return comparable (latest_activity_epoch, state_bar_epoch, sent_signals_count)."""
     sent = state.get("sent_signals") or []
     sent_count = len(sent) if isinstance(sent, list) else 0
     ts_raw = state.get("last_state_bar")
     if not ts_raw and sent_count > 0:
         ts_raw = str(sent[-1]).split("|", 1)[0]
-    if ts_raw:
-        try:
-            ts = pd.Timestamp(ts_raw)
-            if ts.tzinfo is None:
-                ts = ts.tz_localize("UTC")
-            else:
-                ts = ts.tz_convert("UTC")
-            return float(ts.timestamp()), sent_count
-        except Exception:
-            pass
-    return 0.0, sent_count
+    state_ts = _parse_utc_timestamp(ts_raw)
+    scan_ts = _parse_utc_timestamp(state.get("last_scan_utc"))
+    state_epoch = float(state_ts.timestamp()) if state_ts is not None else 0.0
+    scan_epoch = float(scan_ts.timestamp()) if scan_ts is not None else 0.0
+    return max(state_epoch, scan_epoch), state_epoch, sent_count
 
 
 def _fetch_github_json(
@@ -1715,6 +1716,98 @@ def get_weekly_recap_html(
     return _build_weekly_recap_html(trades, reference_date_utc=reference_date_utc)
 
 
+def get_recent_history_html(
+    limit: int = 8,
+    history_path: Path = TRADE_HISTORY_PATH,
+    sync_github: bool = True,
+) -> str:
+    """Return read-only Telegram HTML listing the last `limit` closed trades."""
+    safe_limit = max(1, int(limit))
+    trades, source = _load_latest_trade_history(history_path, sync_github=sync_github)
+    if not trades:
+        return "\n".join(
+            [
+                "📜 <b>XAUUSD 5m ORB — Trade History</b>",
+                "",
+                f"• <b>Source:</b> <code>{html.escape(source)}</code>",
+                "",
+                "<i>No closed trades recorded yet.</i>",
+            ]
+        )
+
+    recent = list(reversed(trades[-safe_limit:]))
+    lines = [
+        f"📜 <b>XAUUSD 5m ORB — Last {len(recent)} Closed Trade{'s' if len(recent) != 1 else ''}</b>",
+        f"• <b>Source:</b> <code>{html.escape(source)}</code> (total: <code>{len(trades)}</code>)",
+        "",
+    ]
+    for trade in recent:
+        res = str(trade.get("result", "FLAT")).upper()
+        res_emoji = (
+            "✅"
+            if res == "TP"
+            else ("❌" if res == "SL" else ("🛡️" if res == "BE" else "⏹"))
+        )
+        ts = _parse_utc_timestamp(trade.get("exit_time") or trade.get("entry_time"))
+        ts_str = (
+            ts.strftime("%Y-%m-%d %H:%M UTC")
+            if ts is not None
+            else str(trade.get("exit_time") or trade.get("entry_time") or "?")
+        )
+        sess = str(trade.get("session", "?"))
+        direction = str(trade.get("direction", "?")).upper()
+        r_val = float(trade.get("r_multiple", 0.0))
+        lines.append(
+            f"• {res_emoji} <code>{html.escape(ts_str)}</code> | "
+            f"<code>{html.escape(sess)}</code> <code>{html.escape(direction)}</code> | "
+            f"<b>{html.escape(res)}</b> (<code>{r_val:+.2f}R</code>)"
+        )
+    return "\n".join(lines)
+
+
+def set_manual_paused(
+    paused: bool,
+    state_path: Path = STATE_PATH,
+    sync_github: bool = True,
+) -> dict[str, Any]:
+    """Persist `manual_paused` flag to local `scanner_state.json` (and GitHub if configured)."""
+    state = load_state(state_path)
+    if sync_github:
+        remote_state = _fetch_github_state()
+        if remote_state is not None and _parse_state_freshness(remote_state) > _parse_state_freshness(state):
+            state = remote_state
+    state["manual_paused"] = bool(paused)
+    save_state(state, state_path)
+    return state
+
+
+def _format_scanner_heartbeat(state: dict[str, Any], now_dt: datetime) -> str:
+    """Format elapsed time since `last_scan_utc` for `/status`."""
+    last_scan_ts = _parse_utc_timestamp(state.get("last_scan_utc"))
+    if last_scan_ts is None:
+        return "N/A (no scan recorded yet)"
+    now_ts = pd.Timestamp(now_dt)
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize("UTC")
+    else:
+        now_ts = now_ts.tz_convert("UTC")
+    elapsed_sec = max(0, int((now_ts - last_scan_ts).total_seconds()))
+    if elapsed_sec < 60:
+        age_str = f"{elapsed_sec}s ago"
+    else:
+        total_mins = elapsed_sec // 60
+        days, rem_mins = divmod(total_mins, 24 * 60)
+        hours, mins = divmod(rem_mins, 60)
+        parts: list[str] = []
+        if days > 0:
+            parts.append(f"{days}d")
+        if hours > 0 or days > 0:
+            parts.append(f"{hours}h")
+        parts.append(f"{mins}m")
+        age_str = f"{' '.join(parts)} ago"
+    return f"{age_str} ({last_scan_ts.strftime('%H:%M UTC')})"
+
+
 def _load_latest_state(
     state_path: Path = STATE_PATH,
     sync_github: bool = True,
@@ -1911,6 +2004,8 @@ def get_market_analysis_html(
     mins_now = now_dt.hour * 60 + now_dt.minute
     is_wk_now = now_dt.weekday() < 5
     active_trade = state.get("active_trade")
+    manual_paused = bool(state.get("manual_paused", False))
+    heartbeat_str = _format_scanner_heartbeat(state, now_dt)
 
     date_strs = df.index.strftime("%Y-%m-%d")
 
@@ -1952,20 +2047,24 @@ def get_market_analysis_html(
                 else "<code>Waiting for first closed 5m ORB bar</code>"
             )
 
-        return "\n".join(
-            [
-                f"⏳ <b>XAUUSD 5m ORB — {html.escape(sess_name)} Range Forming</b>",
-                "",
-                f"• <b>Time:</b> <code>{now_str}</code>",
-                f"• <b>Session:</b> <code>{html.escape(sess_name)} ORB ({orb_s//60:02d}:{orb_s%60:02d}-{orb_e//60:02d}:{orb_e%60:02d} UTC)</code>",
-                f"• <b>Feed / Last Closed:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
-                f"• <b>ORB Bars Closed:</b> <code>{orb_cnt} / 6</code> (min {MIN_ORB_BARS} required)",
-                f"• <b>Developing High / Low:</b> {range_line}",
-                f"• <b>ATR(14):</b> <code>{atr_str}</code>",
-                f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
-                f"• <b>Status:</b> Waiting <code>{mins_left}m</code> for {html.escape(sess_name)} breakout window at <code>{orb_e//60:02d}:{orb_e%60:02d} UTC</code>.",
-            ]
+        orb_lines = [
+            f"⏳ <b>XAUUSD 5m ORB — {html.escape(sess_name)} Range Forming</b>",
+            "",
+            f"• <b>Time:</b> <code>{now_str}</code>",
+            f"• <b>Session:</b> <code>{html.escape(sess_name)} ORB ({orb_s//60:02d}:{orb_s%60:02d}-{orb_e//60:02d}:{orb_e%60:02d} UTC)</code>",
+            f"• <b>Feed / Last Closed:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
+            f"• <b>ORB Bars Closed:</b> <code>{orb_cnt} / 6</code> (min {MIN_ORB_BARS} required)",
+            f"• <b>Developing High / Low:</b> {range_line}",
+            f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+            f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
+            f"• <b>Scanner Heartbeat:</b> <code>{html.escape(heartbeat_str)}</code>",
+        ]
+        if manual_paused:
+            orb_lines.append("• <b>Scanner Mode:</b> <code>⏸ Scanner Paused (manual)</code>")
+        orb_lines.append(
+            f"• <b>Status:</b> Waiting <code>{mins_left}m</code> for {html.escape(sess_name)} breakout window at <code>{orb_e//60:02d}:{orb_e%60:02d} UTC</code>."
         )
+        return "\n".join(orb_lines)
 
     # 2. Inside active breakout window (00:30-06:30, 07:30-13:00, or 14:00-20:30 UTC)
     if bo_sess is not None:
@@ -2048,8 +2147,11 @@ def get_market_analysis_html(
                 f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
                 f"• <b>{html.escape(sess_name)} Slots:</b> <code>BUY: {buy_slot} | SELL: {sell_slot}</code>",
                 f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
+                f"• <b>Scanner Heartbeat:</b> <code>{html.escape(heartbeat_str)}</code>",
             ]
         )
+        if manual_paused:
+            lines.append("• <b>Scanner Mode:</b> <code>⏸ Scanner Paused (manual)</code>")
 
         is_sl_paused = (
             isinstance(state.get("sl_streak"), dict)
@@ -2057,6 +2159,8 @@ def get_market_analysis_html(
         )
         if isinstance(active_trade, dict):
             status_msg = "Managing open virtual trade (BE at +1.0R) until SL/TP or 20:55 UTC hard flat."
+        elif manual_paused:
+            status_msg = "⏸ Scanner Paused (manual) — new breakout entries skipped; use /resume to re-enable."
         elif is_sl_paused:
             status_msg = f"Circuit breaker active ({MAX_CONSECUTIVE_SL_PER_SESSION} consecutive SLs); paused until next session."
         elif buy_slot == "Used" and sell_slot == "Used":
@@ -2117,20 +2221,22 @@ def get_market_analysis_html(
         else "Waiting for next Opening Range window: "
     ) + f"<b>{html.escape(next_name)}</b> at <code>{next_dt.strftime('%Y-%m-%d %H:%M UTC')}</code>."
 
-    return "\n".join(
-        [
-            f"⏸️ <b>XAUUSD 5m ORB — {html.escape(status_label)}</b>",
-            "",
-            f"• <b>Time:</b> <code>{now_str}</code>",
-            f"• <b>Feed / Last Closed Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
-            f"• <b>ATR(14):</b> <code>{atr_str}</code>",
-            f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
-            f"• <b>Previous Session ORB:</b> {prev_line}",
-            f"• <b>Next ORB Window:</b> <code>{html.escape(next_name)}</code> in <code>{countdown_str}</code> (<code>{next_dt.strftime('%m-%d %H:%M UTC')}</code>)",
-            f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
-            f"• <b>Status:</b> {wait_msg}",
-        ]
-    )
+    between_lines = [
+        f"⏸️ <b>XAUUSD 5m ORB — {html.escape(status_label)}</b>",
+        "",
+        f"• <b>Time:</b> <code>{now_str}</code>",
+        f"• <b>Feed / Last Closed Price:</b> <code>{ticker_esc} | ${latest_close:.2f} ({bar_str})</code>",
+        f"• <b>ATR(14):</b> <code>{atr_str}</code>",
+        f"• <b>EMA({EMA_PERIOD}):</b> <code>{ema_str}</code> (<code>{html.escape(ema_bias)}</code>)",
+        f"• <b>Previous Session ORB:</b> {prev_line}",
+        f"• <b>Next ORB Window:</b> <code>{html.escape(next_name)}</code> in <code>{countdown_str}</code> (<code>{next_dt.strftime('%m-%d %H:%M UTC')}</code>)",
+        f"• <b>Position State:</b> {_format_active_trade_line(active_trade)}",
+        f"• <b>Scanner Heartbeat:</b> <code>{html.escape(heartbeat_str)}</code>",
+    ]
+    if manual_paused:
+        between_lines.append("• <b>Scanner Mode:</b> <code>⏸ Scanner Paused (manual)</code>")
+    between_lines.append(f"• <b>Status:</b> {wait_msg}")
+    return "\n".join(between_lines)
 
 
 def run_dry_run() -> int:
@@ -2436,6 +2542,9 @@ def run_once(
 
     if _maybe_send_scheduled_recaps(state, running_history, now_utc, bot_token, chat_id):
         state_changed = True
+
+    state["last_scan_utc"] = now_utc.isoformat()
+    state_changed = True
 
     if newly_closed:
         hist_written = save_trade_history(running_history, history_path)

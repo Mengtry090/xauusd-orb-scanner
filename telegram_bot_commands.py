@@ -6,6 +6,8 @@ Listens via Telegram Bot API `getUpdates` (restricted strictly to
 - `/status`, `/analyze`, `/orb` -> live `get_market_analysis_html()` report
 - `/stats`, `/perf` -> live `get_stats_html()` closed-trade performance report
 - `/today` -> live `get_daily_recap_html()` today's UTC recap report
+- `/history` -> live `get_recent_history_html()` last 8 closed trades report
+- `/pause`, `/resume` -> toggle `manual_paused` in `scanner_state.json`
 - `/help` -> brief command reference
 """
 
@@ -29,7 +31,9 @@ from cloud_orb_scanner import (
     get_current_signal_html,
     get_daily_recap_html,
     get_market_analysis_html,
+    get_recent_history_html,
     get_stats_html,
+    set_manual_paused,
 )
 
 POLL_TIMEOUT_SECONDS = 30
@@ -110,10 +114,42 @@ def _help_html() -> str:
             "• /signal — Active holding signal (entry, PnL, SL/TP) or FLAT status",
             "• /stats — Performance summary (Win Rate, Profit Factor, Net PnL, last 5 trades)",
             "• /today — Today's UTC closed-trade recap & session breakdown",
+            "• /history — Last 8 closed trades (UTC time, outcome, R)",
+            "• /pause — Pause new breakout entries (open trade still managed)",
+            "• /resume — Resume scanning for new breakout entries",
             "• /orb — Quick alias for live ORB status report",
             "• /help — Show this command list",
         ]
     )
+
+
+def _build_inline_keyboard(current_view: str) -> dict[str, Any]:
+    """Build 2x2 Telegram InlineKeyboardMarkup for interactive views."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Refresh", "callback_data": f"view:{current_view}"},
+                {"text": "📡 Status", "callback_data": "view:status"},
+            ],
+            [
+                {"text": "📅 Today", "callback_data": "view:today"},
+                {"text": "📊 Stats", "callback_data": "view:stats"},
+            ],
+        ]
+    }
+
+
+def _render_view_html(view_name: str) -> tuple[str, str]:
+    """Render HTML for a named interactive view; returns `(canonical_view, html)`."""
+    if view_name == "signal":
+        return "signal", get_current_signal_html()
+    if view_name == "today":
+        return "today", get_daily_recap_html()
+    if view_name == "stats":
+        return "stats", get_stats_html()
+    if view_name == "history":
+        return "history", get_recent_history_html()
+    return "status", get_market_analysis_html()
 
 
 def _send_html_message(
@@ -121,25 +157,78 @@ def _send_html_message(
     bot_token: str,
     chat_id: str,
     html_text: str,
+    reply_markup: dict[str, Any] | None = None,
 ) -> None:
     """Send an HTML message via Telegram Bot API using the shared HTTP client."""
     url = f"{TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
-    resp = client.post(
-        url,
-        json={
-            "chat_id": chat_id,
-            "text": html_text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=15.0,
-    )
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    resp = client.post(url, json=payload, timeout=15.0)
     data = resp.json()
     if resp.status_code >= 400 or not data.get("ok", False):
         raise RuntimeError(
             f"Telegram sendMessage failed ({resp.status_code}): "
             f"{data.get('description', resp.text)}"
         )
+
+
+def _edit_html_message(
+    client: httpx.Client,
+    bot_token: str,
+    chat_id: str,
+    message_id: int,
+    html_text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    """Edit an existing Telegram HTML message in place, ignoring unmodified 400s."""
+    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/editMessageText"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    resp = client.post(url, json=payload, timeout=15.0)
+    data = resp.json()
+    if data.get("ok", False):
+        return
+    desc = str(data.get("description", ""))
+    if resp.status_code == 400 and "message is not modified" in desc.lower():
+        return
+    raise RuntimeError(
+        f"Telegram editMessageText failed ({resp.status_code}): {desc or resp.text}"
+    )
+
+
+def _answer_callback_query(
+    client: httpx.Client,
+    bot_token: str,
+    callback_query_id: str,
+    text: str | None = None,
+) -> None:
+    """Acknowledge a Telegram inline button press (best-effort)."""
+    if not callback_query_id:
+        return
+    payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+    try:
+        client.post(
+            f"{TELEGRAM_API_BASE}/bot{bot_token}/answerCallbackQuery",
+            json=payload,
+            timeout=10.0,
+        )
+    except Exception as exc:
+        logger.warning("answerCallbackQuery failed: %s", exc)
 
 
 def _send_typing(client: httpx.Client, bot_token: str, chat_id: str) -> None:
@@ -171,6 +260,9 @@ def _register_bot_menu(client: httpx.Client, bot_token: str) -> None:
                     {"command": "stats", "description": "Performance stats & recent trades"},
                     {"command": "perf", "description": "Alias for /stats"},
                     {"command": "today", "description": "Today's UTC trade recap"},
+                    {"command": "history", "description": "Last 8 closed trades"},
+                    {"command": "pause", "description": "Pause new breakout entries"},
+                    {"command": "resume", "description": "Resume breakout entries"},
                     {"command": "orb", "description": "Current Opening Range details"},
                     {"command": "help", "description": "List available commands"},
                 ]
@@ -189,13 +281,59 @@ def _extract_command(text: str) -> str:
     return stripped.split()[0].split("@")[0].lower()
 
 
+def _handle_callback_query(
+    client: httpx.Client,
+    bot_token: str,
+    allowed_chat_id: str,
+    callback_query: dict[str, Any],
+) -> None:
+    """Handle an inline keyboard callback_query for the authorized chat."""
+    cb_id = str(callback_query.get("id") or "")
+    msg = callback_query.get("message")
+    if not isinstance(msg, dict):
+        _answer_callback_query(client, bot_token, cb_id)
+        return
+    chat_id = str(msg.get("chat", {}).get("id", "")).strip()
+    if chat_id != allowed_chat_id:
+        return
+
+    raw_data = str(callback_query.get("data") or "").strip()
+    view_name = raw_data.split(":", 1)[1] if raw_data.startswith("view:") else "status"
+    logger.info("Handling callback_query %r for authorized chat", raw_data)
+
+    try:
+        canonical_view, body_html = _render_view_html(view_name)
+    except Exception as exc:
+        logger.exception("Callback view %r failed", view_name)
+        canonical_view = view_name if view_name in ("signal", "today", "stats", "history") else "status"
+        body_html = (
+            f"⚠️ <b>View Refresh Error</b>\n"
+            f"<code>{html.escape(str(exc))}</code>"
+        )
+
+    msg_id = msg.get("message_id")
+    kb = _build_inline_keyboard(canonical_view)
+    try:
+        if isinstance(msg_id, int):
+            _edit_html_message(client, bot_token, allowed_chat_id, msg_id, body_html, reply_markup=kb)
+        else:
+            _send_html_message(client, bot_token, allowed_chat_id, body_html, reply_markup=kb)
+    finally:
+        _answer_callback_query(client, bot_token, cb_id)
+
+
 def _handle_update(
     client: httpx.Client,
     bot_token: str,
     allowed_chat_id: str,
     update: dict[str, Any],
 ) -> None:
-    """Process one Telegram update if it originates from the authorized chat."""
+    """Process one Telegram update (message or callback_query) from the authorized chat."""
+    cb = update.get("callback_query")
+    if isinstance(cb, dict):
+        _handle_callback_query(client, bot_token, allowed_chat_id, cb)
+        return
+
     msg = update.get("message")
     if not isinstance(msg, dict):
         return
@@ -215,7 +353,13 @@ def _handle_update(
                 f"⚠️ <b>Signal Status Error</b>\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
-        _send_html_message(client, bot_token, allowed_chat_id, signal_html)
+        _send_html_message(
+            client,
+            bot_token,
+            allowed_chat_id,
+            signal_html,
+            reply_markup=_build_inline_keyboard("signal"),
+        )
     elif cmd in ("/status", "/analyze", "/orb"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_typing(client, bot_token, allowed_chat_id)
@@ -227,7 +371,13 @@ def _handle_update(
                 f"⚠️ <b>Market Analysis Error</b>\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
-        _send_html_message(client, bot_token, allowed_chat_id, report_html)
+        _send_html_message(
+            client,
+            bot_token,
+            allowed_chat_id,
+            report_html,
+            reply_markup=_build_inline_keyboard("status"),
+        )
     elif cmd in ("/stats", "/perf"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_typing(client, bot_token, allowed_chat_id)
@@ -239,7 +389,13 @@ def _handle_update(
                 f"⚠️ <b>Stats Error</b>\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
-        _send_html_message(client, bot_token, allowed_chat_id, stats_html)
+        _send_html_message(
+            client,
+            bot_token,
+            allowed_chat_id,
+            stats_html,
+            reply_markup=_build_inline_keyboard("stats"),
+        )
     elif cmd == "/today":
         logger.info("Handling %s for authorized chat", cmd)
         _send_typing(client, bot_token, allowed_chat_id)
@@ -251,7 +407,61 @@ def _handle_update(
                 f"⚠️ <b>Daily Recap Error</b>\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
-        _send_html_message(client, bot_token, allowed_chat_id, recap_html)
+        _send_html_message(
+            client,
+            bot_token,
+            allowed_chat_id,
+            recap_html,
+            reply_markup=_build_inline_keyboard("today"),
+        )
+    elif cmd == "/history":
+        logger.info("Handling %s for authorized chat", cmd)
+        _send_typing(client, bot_token, allowed_chat_id)
+        try:
+            hist_html = get_recent_history_html()
+        except Exception as exc:
+            logger.exception("Trade history failed for %s", cmd)
+            hist_html = (
+                f"⚠️ <b>Trade History Error</b>\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+        _send_html_message(
+            client,
+            bot_token,
+            allowed_chat_id,
+            hist_html,
+            reply_markup=_build_inline_keyboard("history"),
+        )
+    elif cmd == "/pause":
+        logger.info("Handling %s for authorized chat", cmd)
+        try:
+            st = set_manual_paused(True)
+            active_note = (
+                "\n• <b>Open Position:</b> Existing active trade will still be managed to SL/TP/BE/Hard Flat."
+                if isinstance(st.get("active_trade"), dict)
+                else ""
+            )
+            pause_html = (
+                "⏸ <b>Scanner Paused (manual)</b>\n\n"
+                "• New breakout entries are paused until you send /resume."
+                f"{active_note}"
+            )
+        except Exception as exc:
+            logger.exception("Pause command failed")
+            pause_html = f"⚠️ <b>Pause Error</b>\n<code>{html.escape(str(exc))}</code>"
+        _send_html_message(client, bot_token, allowed_chat_id, pause_html)
+    elif cmd == "/resume":
+        logger.info("Handling %s for authorized chat", cmd)
+        try:
+            set_manual_paused(False)
+            resume_html = (
+                "▶️ <b>Scanner Resumed</b>\n\n"
+                "• Breakout entry scanning is active again."
+            )
+        except Exception as exc:
+            logger.exception("Resume command failed")
+            resume_html = f"⚠️ <b>Resume Error</b>\n<code>{html.escape(str(exc))}</code>"
+        _send_html_message(client, bot_token, allowed_chat_id, resume_html)
     elif cmd in ("/help", "/start"):
         logger.info("Handling %s for authorized chat", cmd)
         _send_html_message(client, bot_token, allowed_chat_id, _help_html())
@@ -279,7 +489,7 @@ def run_polling() -> int:
                 try:
                     params: dict[str, Any] = {
                         "timeout": POLL_TIMEOUT_SECONDS,
-                        "allowed_updates": ["message"],
+                        "allowed_updates": ["message", "callback_query"],
                     }
                     if offset is not None:
                         params["offset"] = offset
