@@ -54,12 +54,12 @@
   "active_trade": null,
   "last_state_bar": "2026-12-18T07:50:00+00:00",
   "sl_streak": {
-    "date": "2026-12-19",
+    "date": "2026-12-20",
     "count": 0,
     "paused_session": null
   },
   "last_daily_recap_date": "2026-12-18",
   "last_weekly_recap_date": "2026-12-18",
   "manual_paused": false,
-  "last_scan_utc": "2026-12-20T00:01:02.853578+00:00"
+  "last_scan_utc": "2026-12-20T00:05:44.475815+00:00"
 }
