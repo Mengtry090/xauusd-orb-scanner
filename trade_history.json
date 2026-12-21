@@ -109,5 +109,19 @@
     "result": "SL",
     "pnl_oz": -3.69,
     "r_multiple": -1.0
+  },
+  {
+    "session": "London",
+    "direction": "SELL",
+    "entry_time": "2026-12-21T08:00:00+00:00",
+    "exit_time": "2026-12-21T08:50:00+00:00",
+    "entry": 3645.62785,
+    "sl": 3645.62785,
+    "initial_sl": 3649.642015595149,
+    "tp": 3637.599518809701,
+    "exit_price": 3645.62785,
+    "result": "BE",
+    "pnl_oz": -0.0,
+    "r_multiple": -0.0
   }
 ]
