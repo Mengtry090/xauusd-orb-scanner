@@ -61,10 +61,10 @@
     "bar_time": "2026-12-21T08:00:00+00:00",
     "entry_date": "2026-12-21",
     "entry": 3645.62785,
-    "sl": 3649.642015595149,
+    "sl": 3645.62785,
     "initial_sl": 3649.642015595149,
     "tp": 3637.599518809701,
-    "be_moved": false,
+    "be_moved": true,
     "orb_high": 3655.90612,
     "orb_low": 3647.63815,
     "atr14": 3.2113324761195354,
@@ -72,7 +72,7 @@
     "signal_chat_id": "702913236",
     "base_html": "\ud83d\udd34 <b>XAUUSD 5m ORB SELL</b>\n\n\u2022 <b>Session:</b> <code>London</code>\n\u2022 <b>Entry:</b> <code>3645.63</code>\n\u2022 <b>SL:</b> <code>3649.64</code>\n\u2022 <b>TP:</b> <code>3637.60</code>\n\u2022 <b>ORB High:</b> <code>3655.91</code>\n\u2022 <b>ORB Low:</b> <code>3647.64</code>\n\u2022 <b>ATR(14):</b> <code>3.21</code>\n\u2022 <b>Time:</b> <code>2026-12-21 08:00 UTC</code>"
   },
-  "last_state_bar": "2026-12-21T08:00:00+00:00",
+  "last_state_bar": "2026-12-21T08:25:00+00:00",
   "sl_streak": {
     "date": "2026-12-21",
     "count": 0,
@@ -81,5 +81,5 @@
   "last_daily_recap_date": "2026-12-18",
   "last_weekly_recap_date": "2026-12-18",
   "manual_paused": false,
-  "last_scan_utc": "2026-12-21T08:25:42.975889+00:00"
+  "last_scan_utc": "2026-12-21T08:30:59.227167+00:00"
 }
