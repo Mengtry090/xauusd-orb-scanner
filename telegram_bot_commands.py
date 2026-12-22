@@ -16,28 +16,46 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import os
 import signal
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from cloud_orb_scanner import (
+    STATE_PATH,
     TELEGRAM_API_BASE,
+    TRADE_HISTORY_PATH,
+    _fetch_github_state,
+    _fetch_github_trade_history,
+    _get_github_token,
     _get_telegram_config,
+    _parse_history_freshness,
+    _parse_state_freshness,
+    _push_github_file,
     get_current_signal_html,
     get_daily_recap_html,
     get_market_analysis_html,
     get_recent_history_html,
     get_stats_html,
+    load_state,
+    load_trade_history,
+    run_once,
+    save_state,
+    save_trade_history,
     set_manual_paused,
 )
 
 POLL_TIMEOUT_SECONDS = 30
 RETRY_SLEEP_SECONDS = 5
+EMBEDDED_SCAN_INTERVAL_SECONDS = 300
+EMBEDDED_SCAN_OFFSET_SECONDS = 60  # :01, :06, :11, ... UTC
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +66,8 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_bot_commands")
 
 _STOP_REQUESTED = False
+_STOP_EVENT = threading.Event()
+_SCANNER_LOCK = threading.Lock()
 
 
 class _HealthCheckHandler(BaseHTTPRequestHandler):
@@ -102,6 +122,147 @@ def _handle_stop_signal(signum: int, _frame: Any) -> None:
     global _STOP_REQUESTED
     logger.info("Received signal %s; stopping Telegram command listener...", signum)
     _STOP_REQUESTED = True
+    _STOP_EVENT.set()
+
+
+def _is_embedded_scanner_enabled() -> bool:
+    """Return True when ENABLE_EMBEDDED_SCANNER is enabled (defaults to on)."""
+    raw = os.environ.get("ENABLE_EMBEDDED_SCANNER", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _is_in_scan_window(now_utc: datetime) -> bool:
+    """Return True during Mon-Fri 00:00-21:59 UTC."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+    return now_utc.weekday() < 5 and 0 <= now_utc.hour <= 21
+
+
+def _seconds_until_next_aligned_scan(
+    now_epoch: float | None = None,
+    interval_sec: int = EMBEDDED_SCAN_INTERVAL_SECONDS,
+    offset_sec: int = EMBEDDED_SCAN_OFFSET_SECONDS,
+) -> float:
+    """Compute seconds until the next aligned scan slot (:01, :06, :11, ... UTC)."""
+    if now_epoch is None:
+        now_epoch = time.time()
+    next_slot = (
+        math.floor((now_epoch - offset_sec) / float(interval_sec)) + 1
+    ) * float(interval_sec) + offset_sec
+    return max(0.5, next_slot - now_epoch)
+
+
+def _read_bytes_or_none(path: Path) -> bytes | None:
+    """Return raw file bytes if present, else None."""
+    try:
+        return path.read_bytes() if path.exists() else None
+    except OSError:
+        return None
+
+
+def _hydrate_state_from_github() -> None:
+    """Pull fresher scanner_state.json / trade_history.json from GitHub on startup."""
+    if not _get_github_token():
+        return
+    with _SCANNER_LOCK:
+        try:
+            local_state = load_state(STATE_PATH)
+            remote_state = _fetch_github_state()
+            if remote_state is not None and _parse_state_freshness(remote_state) > _parse_state_freshness(local_state):
+                save_state(remote_state, STATE_PATH)
+                logger.info("Hydrated fresher scanner_state.json from GitHub")
+        except Exception as exc:
+            logger.warning("Startup GitHub state hydration failed: %s", exc)
+
+        try:
+            local_history = load_trade_history(TRADE_HISTORY_PATH)
+            remote_history = _fetch_github_trade_history()
+            if remote_history is not None and _parse_history_freshness(remote_history) > _parse_history_freshness(local_history):
+                save_trade_history(remote_history, TRADE_HISTORY_PATH)
+                logger.info("Hydrated fresher trade_history.json from GitHub")
+        except Exception as exc:
+            logger.warning("Startup GitHub trade history hydration failed: %s", exc)
+
+
+def _sync_state_files_to_github(
+    prev_state_bytes: bytes | None,
+    prev_history_bytes: bytes | None,
+) -> None:
+    """Push changed state/history files to GitHub when GITHUB_TOKEN is configured."""
+    if not _get_github_token():
+        return
+    cur_history_bytes = _read_bytes_or_none(TRADE_HISTORY_PATH)
+    if cur_history_bytes is not None and cur_history_bytes != prev_history_bytes:
+        _push_github_file(
+            "trade_history.json",
+            TRADE_HISTORY_PATH,
+            "chore: update trade history [skip ci]",
+        )
+    cur_state_bytes = _read_bytes_or_none(STATE_PATH)
+    if cur_state_bytes is not None and cur_state_bytes != prev_state_bytes:
+        _push_github_file(
+            "scanner_state.json",
+            STATE_PATH,
+            "chore: update scanner state [skip ci]",
+        )
+
+
+def _embedded_scanner_loop() -> None:
+    """Run cloud_orb_scanner.run_once() every 5m aligned to :01/:06/:11 UTC (Mon-Fri 00-21)."""
+    _hydrate_state_from_github()
+    logger.info(
+        "Embedded 5m ORB scanner thread started (Mon-Fri 00:00-21:59 UTC, aligned +%ss)",
+        EMBEDDED_SCAN_OFFSET_SECONDS,
+    )
+    while not _STOP_EVENT.is_set():
+        sleep_sec = _seconds_until_next_aligned_scan()
+        next_wake = datetime.now(timezone.utc) + timedelta(seconds=sleep_sec)
+        logger.debug("Embedded scanner sleeping %.1fs until %s", sleep_sec, next_wake.strftime("%H:%M:%S UTC"))
+        if _STOP_EVENT.wait(timeout=sleep_sec):
+            break
+
+        now_utc = datetime.now(timezone.utc)
+        if not _is_in_scan_window(now_utc):
+            continue
+
+        if not _SCANNER_LOCK.acquire(blocking=False):
+            logger.info("Skipping embedded scan cycle; scanner lock is busy")
+            continue
+
+        try:
+            prev_state_bytes = _read_bytes_or_none(STATE_PATH)
+            prev_history_bytes = _read_bytes_or_none(TRADE_HISTORY_PATH)
+            rc = run_once(
+                state_path=STATE_PATH,
+                history_path=TRADE_HISTORY_PATH,
+                now_utc=now_utc,
+            )
+            if rc == 0:
+                _sync_state_files_to_github(prev_state_bytes, prev_history_bytes)
+            else:
+                logger.warning("Embedded scan cycle exited with code %s", rc)
+        except Exception:
+            logger.exception("Embedded scan cycle failed")
+        finally:
+            _SCANNER_LOCK.release()
+
+    logger.info("Embedded 5m ORB scanner thread stopped cleanly.")
+
+
+def _start_embedded_scanner() -> threading.Thread | None:
+    """Start background 5m ORB scanner daemon thread if ENABLE_EMBEDDED_SCANNER is on."""
+    if not _is_embedded_scanner_enabled():
+        logger.info("Embedded 5m ORB scanner disabled (ENABLE_EMBEDDED_SCANNER=%r)", os.environ.get("ENABLE_EMBEDDED_SCANNER"))
+        return None
+    thread = threading.Thread(
+        target=_embedded_scanner_loop,
+        name="embedded-orb-scanner",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def _help_html() -> str:
@@ -435,7 +596,10 @@ def _handle_update(
     elif cmd == "/pause":
         logger.info("Handling %s for authorized chat", cmd)
         try:
-            st = set_manual_paused(True)
+            with _SCANNER_LOCK:
+                prev_state_bytes = _read_bytes_or_none(STATE_PATH)
+                st = set_manual_paused(True)
+                _sync_state_files_to_github(prev_state_bytes, _read_bytes_or_none(TRADE_HISTORY_PATH))
             active_note = (
                 "\n• <b>Open Position:</b> Existing active trade will still be managed to SL/TP/BE/Hard Flat."
                 if isinstance(st.get("active_trade"), dict)
@@ -453,7 +617,10 @@ def _handle_update(
     elif cmd == "/resume":
         logger.info("Handling %s for authorized chat", cmd)
         try:
-            set_manual_paused(False)
+            with _SCANNER_LOCK:
+                prev_state_bytes = _read_bytes_or_none(STATE_PATH)
+                set_manual_paused(False)
+                _sync_state_files_to_github(prev_state_bytes, _read_bytes_or_none(TRADE_HISTORY_PATH))
             resume_html = (
                 "▶️ <b>Scanner Resumed</b>\n\n"
                 "• Breakout entry scanning is active again."
@@ -478,6 +645,7 @@ def run_polling() -> int:
         return 1
 
     health_server = _start_health_server()
+    scanner_thread = _start_embedded_scanner()
     offset: int | None = None
     timeout_cfg = httpx.Timeout(POLL_TIMEOUT_SECONDS + 15.0, connect=10.0)
     try:
@@ -517,6 +685,9 @@ def run_polling() -> int:
                     logger.warning("Polling error (%s); retrying in %ss...", exc, RETRY_SLEEP_SECONDS)
                     time.sleep(RETRY_SLEEP_SECONDS)
     finally:
+        _STOP_EVENT.set()
+        if scanner_thread is not None:
+            scanner_thread.join(timeout=5.0)
         health_server.shutdown()
         health_server.server_close()
 

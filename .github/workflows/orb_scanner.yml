@@ -1,10 +1,16 @@
 name: XAUUSD 5m ORB Scanner
 
 on:
-  schedule:
-    # Offset +1m past every 5m close during Asian, London & NY sessions (Mon-Fri UTC)
-    - cron: '1-56/5 0-21 * * 1-5'
+  # Disabled: 5m scanner now runs embedded inside the Render service (telegram_bot_commands.py)
+  # to avoid exhausting private-repo GitHub Actions free minutes.
+  # schedule:
+  #   # Offset +1m past every 5m close during Asian, London & NY sessions (Mon-Fri UTC)
+  #   - cron: '1-56/5 0-21 * * 1-5'
   workflow_dispatch:
+
+concurrency:
+  group: xauusd-orb-scanner
+  cancel-in-progress: false
 
 permissions:
   contents: write

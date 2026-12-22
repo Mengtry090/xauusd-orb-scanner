@@ -1435,6 +1435,83 @@ def _fetch_github_trade_history(
     return _normalize_trade_history(data) if data is not None else None
 
 
+def _push_github_file(
+    filename: str,
+    local_path: Path,
+    commit_message: str,
+    repo: str = GITHUB_REPO,
+    branch: str = "main",
+) -> bool:
+    """Push a local JSON file to GitHub via the Contents API when GITHUB_TOKEN is set.
+
+    Retries once on HTTP 409 (SHA conflict). Returns True on HTTP 200/201.
+    """
+    token = _get_github_token()
+    if not token or not local_path.exists():
+        return False
+
+    try:
+        raw_bytes = local_path.read_bytes()
+    except OSError as exc:
+        logger.warning("Could not read %s for GitHub push (%s)", local_path, exc)
+        return False
+
+    api_url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    headers = {
+        "User-Agent": "xauusd-orb-scanner",
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    encoded_content = base64.b64encode(raw_bytes).decode("ascii")
+
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            for attempt in range(2):
+                sha: Optional[str] = None
+                get_resp = client.get(api_url, params={"ref": branch}, headers=headers)
+                if get_resp.status_code == 200:
+                    meta = get_resp.json()
+                    sha = meta.get("sha")
+                    existing_b64 = (meta.get("content") or "").replace("\n", "")
+                    if existing_b64 == encoded_content:
+                        return False
+                elif get_resp.status_code != 404:
+                    logger.warning(
+                        "GitHub GET %s returned HTTP %s before push",
+                        filename,
+                        get_resp.status_code,
+                    )
+                    return False
+
+                payload: dict[str, Any] = {
+                    "message": commit_message,
+                    "content": encoded_content,
+                    "branch": branch,
+                }
+                if sha:
+                    payload["sha"] = sha
+
+                put_resp = client.put(api_url, json=payload, headers=headers)
+                if put_resp.status_code in (200, 201):
+                    logger.info("Pushed %s to GitHub (%s@%s)", filename, repo, branch)
+                    return True
+                if put_resp.status_code == 409 and attempt == 0:
+                    logger.warning("GitHub SHA conflict pushing %s; retrying once...", filename)
+                    continue
+                logger.warning(
+                    "GitHub PUT %s failed (HTTP %s): %s",
+                    filename,
+                    put_resp.status_code,
+                    put_resp.text[:200],
+                )
+                return False
+    except Exception as exc:
+        logger.warning("GitHub push for %s failed (%s)", filename, exc)
+        return False
+    return False
+
+
 def _parse_history_freshness(history: list[dict[str, Any]]) -> tuple[int, float]:
     """Return comparable (trade_count, latest_exit_epoch) for history freshness."""
     if not history:
