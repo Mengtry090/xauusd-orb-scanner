@@ -137,5 +137,19 @@
     "result": "TP",
     "pnl_oz": 7.04,
     "r_multiple": 2.0
+  },
+  {
+    "session": "Asian",
+    "direction": "BUY",
+    "entry_time": "2026-12-23T00:50:00+00:00",
+    "exit_time": "2026-12-23T01:00:00+00:00",
+    "entry": 3607.05389,
+    "sl": 3603.8548978224203,
+    "initial_sl": 3603.8548978224203,
+    "tp": 3613.45187435516,
+    "exit_price": 3603.8548978224203,
+    "result": "SL",
+    "pnl_oz": -3.2,
+    "r_multiple": -1.0
   }
 ]
