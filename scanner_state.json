@@ -69,11 +69,11 @@
   "last_state_bar": "2026-12-23T01:20:00+00:00",
   "sl_streak": {
     "date": "2026-12-23",
-    "count": 2,
-    "paused_session": "2026-12-23|Asian"
+    "count": 0,
+    "paused_session": null
   },
   "last_daily_recap_date": "2026-12-22",
   "last_weekly_recap_date": "2026-12-18",
   "manual_paused": false,
-  "last_scan_utc": "2026-12-23T07:30:53.211483+00:00"
+  "last_scan_utc": "2026-12-23T07:35:39.759246+00:00"
 }
