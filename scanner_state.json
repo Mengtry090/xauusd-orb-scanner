@@ -87,11 +87,11 @@
   "last_state_bar": "2026-12-25T12:20:00+00:00",
   "sl_streak": {
     "date": "2026-12-25",
-    "count": 2,
-    "paused_session": "2026-12-25|London"
+    "count": 0,
+    "paused_session": null
   },
   "last_daily_recap_date": "2026-12-24",
   "last_weekly_recap_date": "2026-12-18",
   "manual_paused": false,
-  "last_scan_utc": "2026-12-25T14:00:56.858335+00:00"
+  "last_scan_utc": "2026-12-25T14:05:34.901191+00:00"
 }
