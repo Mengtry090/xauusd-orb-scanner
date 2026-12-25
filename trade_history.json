@@ -235,5 +235,19 @@
     "result": "SL",
     "pnl_oz": -0.53,
     "r_multiple": -1.0
+  },
+  {
+    "session": "NY",
+    "direction": "SELL",
+    "entry_time": "2026-12-25T19:00:00+00:00",
+    "exit_time": "2026-12-25T19:05:00+00:00",
+    "entry": 3639.22085,
+    "sl": 3639.726152143882,
+    "initial_sl": 3639.726152143882,
+    "tp": 3638.210245712237,
+    "exit_price": 3639.726152143882,
+    "result": "SL",
+    "pnl_oz": -0.51,
+    "r_multiple": -1.0
   }
 ]
