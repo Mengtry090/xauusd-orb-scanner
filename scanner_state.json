@@ -25,7 +25,8 @@
     "2026-12-25T10:40:00Z|London|BUY",
     "2026-12-25T12:15:00Z|London|SELL",
     "2026-12-25T19:00:00Z|NY|SELL",
-    "2026-12-28T01:45:00Z|Asian|SELL"
+    "2026-12-28T01:45:00Z|Asian|SELL",
+    "2026-12-28T07:30:00Z|London|SELL"
   ],
   "session_directions": {
     "2026-12-15|London": [
@@ -89,10 +90,29 @@
     ],
     "2026-12-28|Asian": [
       "SELL"
+    ],
+    "2026-12-28|London": [
+      "SELL"
     ]
   },
-  "active_trade": null,
-  "last_state_bar": "2026-12-28T02:00:00+00:00",
+  "active_trade": {
+    "session": "London",
+    "direction": "SELL",
+    "bar_time": "2026-12-28T07:30:00+00:00",
+    "entry_date": "2026-12-28",
+    "entry": 3597.81515,
+    "sl": 3602.0591275362426,
+    "initial_sl": 3602.0591275362426,
+    "tp": 3589.327194927514,
+    "be_moved": false,
+    "orb_high": 3605.92026,
+    "orb_low": 3598.28722,
+    "atr14": 3.39518202899429,
+    "signal_message_id": 239,
+    "signal_chat_id": "702913236",
+    "base_html": "\ud83d\udd34 <b>XAUUSD 5m ORB SELL</b>\n\n\u2022 <b>Session:</b> <code>London</code>\n\u2022 <b>Entry:</b> <code>3597.82</code>\n\u2022 <b>SL:</b> <code>3602.06</code>\n\u2022 <b>TP:</b> <code>3589.33</code>\n\u2022 <b>ORB High:</b> <code>3605.92</code>\n\u2022 <b>ORB Low:</b> <code>3598.29</code>\n\u2022 <b>ATR(14):</b> <code>3.40</code>\n\u2022 <b>Time:</b> <code>2026-12-28 07:30 UTC</code>"
+  },
+  "last_state_bar": "2026-12-28T07:30:00+00:00",
   "sl_streak": {
     "date": "2026-12-28",
     "count": 1,
@@ -101,5 +121,5 @@
   "last_daily_recap_date": "2026-12-25",
   "last_weekly_recap_date": "2026-12-25",
   "manual_paused": false,
-  "last_scan_utc": "2026-12-28T07:30:54.640228+00:00"
+  "last_scan_utc": "2026-12-28T07:35:58.328364+00:00"
 }
