@@ -121,31 +121,15 @@
       "BUY"
     ]
   },
-  "active_trade": {
-    "session": "Asian",
-    "direction": "BUY",
-    "bar_time": "2027-01-01T03:00:00+00:00",
-    "entry_date": "2027-01-01",
-    "entry": 3576.48176,
-    "sl": 3576.057446877683,
-    "initial_sl": 3576.057446877683,
-    "tp": 3577.3303862446337,
-    "be_moved": false,
-    "orb_high": 3576.05676,
-    "orb_low": 3575.84049,
-    "atr14": 0.3394504978535021,
-    "signal_message_id": 263,
-    "signal_chat_id": "702913236",
-    "base_html": "\ud83d\udfe2 <b>XAUUSD 5m ORB BUY</b>\n\n\u2022 <b>Session:</b> <code>Asian</code>\n\u2022 <b>Entry:</b> <code>3576.48</code>\n\u2022 <b>SL:</b> <code>3576.06</code>\n\u2022 <b>TP:</b> <code>3577.33</code>\n\u2022 <b>ORB High:</b> <code>3576.06</code>\n\u2022 <b>ORB Low:</b> <code>3575.84</code>\n\u2022 <b>ATR(14):</b> <code>0.34</code>\n\u2022 <b>Time:</b> <code>2027-01-01 03:00 UTC</code>"
-  },
-  "last_state_bar": "2027-01-01T03:00:00+00:00",
+  "active_trade": null,
+  "last_state_bar": "2027-01-01T03:05:00+00:00",
   "sl_streak": {
     "date": "2027-01-01",
-    "count": 0,
+    "count": 1,
     "paused_session": null
   },
   "last_daily_recap_date": "2026-12-31",
   "last_weekly_recap_date": "2026-12-25",
   "manual_paused": false,
-  "last_scan_utc": "2027-01-01T03:05:33.671923+00:00"
+  "last_scan_utc": "2027-01-01T03:10:44.408856+00:00"
 }
