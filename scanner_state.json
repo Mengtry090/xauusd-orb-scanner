@@ -128,8 +128,8 @@
     "count": 1,
     "paused_session": null
   },
-  "last_daily_recap_date": "2026-12-31",
-  "last_weekly_recap_date": "2026-12-25",
+  "last_daily_recap_date": "2027-01-01",
+  "last_weekly_recap_date": "2027-01-01",
   "manual_paused": false,
-  "last_scan_utc": "2027-01-01T20:55:28.940882+00:00"
+  "last_scan_utc": "2027-01-01T21:00:53.290165+00:00"
 }
